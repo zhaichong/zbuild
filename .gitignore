@@ -34,6 +34,8 @@ desktop.ini
 # Temp / debug
 tmp/
 tools-cache/
+npm_cache/
+.pytest_cache/
 *.log
 references/tool-config.json
 references/build-history.json

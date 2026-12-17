@@ -28,7 +28,6 @@ HISTORY_DIR = DATA_DIR / "history" if _DATA_DIR_ENV else APP_DIR / "references" 
 TEMPLATES_DIR = (
     DATA_DIR / "templates" if _DATA_DIR_ENV else APP_DIR / "references" / "templates"
 )
-APP_ICON_PATH = APP_DIR / "assets" / "app.ico"
 UPGRADE_DOC_NAME = "全部升级说明.docx"
 UPGRADE_DOC_PATH = APP_DIR / UPGRADE_DOC_NAME
 DEFAULT_SVN_ROOT = "https://10.1.1.120/svn/智慧病房特殊订单"

@@ -1,6 +1,6 @@
 /** @type {import('tailwindcss').Config} */
 export default {
-  content: ['./index.html', './mini.html', './src/**/*.{ts,vue}'],
+  content: ['./index.html', './src/**/*.{ts,vue}'],
   theme: {
     extend: {
       colors: {

@@ -669,6 +669,18 @@ const defaultConfig: AppConfig = {
   uploadToServer: false,
   localOutputDir: '',
   serverUploadPaths: {},
+  pdm: {
+    enabled: true,
+    url: 'http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/homepage',
+    folderUrl:
+      'http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/tcomp/infoPage?ContainerOid=OR%3Awt.pdmlink.PDMLinkProduct%3A40252576&oid=OR%3Awt.folder.SubFolder%3A177680081&u8=1',
+    username: '',
+    password: '',
+    docType: 'wt.doc.WTDocument|cn.com.ticedan',
+    testStage: '特殊订单',
+    productCategory: '智慧病房',
+    changeType: '计算机软件更改',
+  },
   form: {
     hospitalName: '',
     orderNo: '',
@@ -697,6 +709,9 @@ onMounted(async () => {
       store.config = JSON.parse(JSON.stringify(defaultConfig))
     }
     const cfg = store.config!
+    if (!cfg.pdm) {
+      cfg.pdm = JSON.parse(JSON.stringify(defaultConfig.pdm))
+    }
     if (!cfg.svnLocations || cfg.svnLocations.length === 0) {
       cfg.svnLocations = [
         {

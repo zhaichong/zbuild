@@ -80,6 +80,7 @@ class ProfileStore:
             "secretStatus": {
                 "svnPassword": bool(secrets.get("svn_credentials", {}).get("password")),
                 "serverPassword": bool(secrets.get("server", {}).get("password")),
+                "pdmPassword": bool(secrets.get("pdm", {}).get("password")),
             },
         }
 
@@ -131,6 +132,21 @@ class ProfileStore:
                     public["server"]["password"] = ""
                 if "server" in secrets:
                     secrets["server"]["password"] = ""
+
+            incoming_pdm = config.get("pdm") if isinstance(config.get("pdm"), dict) else None
+            if incoming_pdm is not None:
+                incoming_pdm_pass = incoming_pdm.get("password")
+                old_pdm_pass = (current_secrets.get("pdm") or {}).get("password")
+                if incoming_pdm_pass in (None, SECRET_MARKER) and old_pdm_pass:
+                    public.setdefault("pdm", {})["password"] = SECRET_MARKER
+                    secrets.setdefault("pdm", {})["password"] = old_pdm_pass
+                elif incoming_pdm_pass == "":
+                    if "pdm" in public:
+                        public["pdm"]["password"] = ""
+                    if "pdm" in secrets:
+                        secrets["pdm"]["password"] = ""
+            elif "pdm" in current_secrets:
+                secrets.pop("pdm", None)
             ciphertext = encrypt_secret_json(self.codec, secrets)
             self._db.execute(
                 """INSERT INTO profiles(profile_id, config_json, secret_ciphertext, updated_at)

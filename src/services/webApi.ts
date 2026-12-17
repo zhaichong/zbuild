@@ -191,7 +191,7 @@ export const webApi = {
     const response = await request<{
       config: AppConfig
       revision: string
-      secretStatus: { svnPassword: boolean; serverPassword: boolean }
+      secretStatus: { svnPassword: boolean; serverPassword: boolean; pdmPassword?: boolean }
       systemConfigEditable: boolean
     }>('/api/config')
     configRevision = response.revision
@@ -230,7 +230,7 @@ export const webApi = {
     const response = await request<{
       config: AppConfig
       revision: string
-      secretStatus: { svnPassword: boolean; serverPassword: boolean }
+      secretStatus: { svnPassword: boolean; serverPassword: boolean; pdmPassword?: boolean }
       systemConfigEditable: boolean
     }>(
       '/api/config', {
@@ -427,6 +427,37 @@ export const webApi = {
 
   createOrderDir: (payload: Record<string, unknown>): Promise<{ success: boolean; message: string; dir?: string; excel?: string }> =>
     request<{ success: boolean; message: string; dir?: string; excel?: string }>('/api/order-dir/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testPdm: (payload: {
+    url?: string
+    folderUrl?: string
+    username?: string
+    password?: string
+  }): Promise<{ success: boolean; title?: string; folderOid?: string; containerOid?: string; message: string }> =>
+    request('/api/pdm/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  submitOrderToPdm: (payload: {
+    excelPath: string
+    orderNo: string
+    hospitalName: string
+    pdm?: Record<string, unknown>
+  }): Promise<{
+    success: boolean
+    folderOid?: string
+    folderName?: string
+    folderExisted?: boolean
+    folderUrl?: string
+    docName?: string
+    fileName?: string
+    message: string
+  }> =>
+    request('/api/pdm/submit-order', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

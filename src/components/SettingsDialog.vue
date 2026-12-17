@@ -879,6 +879,140 @@
                   </div>
                 </div>
               </div>
+
+              <!-- PDM 提测单自动提交配置 -->
+              <div
+                v-if="store.config.pdm"
+                class="bg-white border border-slate-200/80 rounded-xl p-5 shadow-2xs space-y-4"
+              >
+                <div class="flex items-center justify-between gap-3 flex-wrap">
+                  <div class="flex items-center gap-2">
+                    <span class="w-2 h-2 rounded-full bg-indigo-500" />
+                    <div>
+                      <h4 class="text-xs font-semibold text-slate-800">PDM 提测单自动提交 (Windchill)</h4>
+                      <p class="text-[11px] text-slate-400">勾选「创建提测单」并打包成功后，自动在 PDM 创建「订单号+医院名称」文件夹并上传 Excel 提测单</p>
+                    </div>
+                  </div>
+                  <label class="inline-flex items-center gap-2 cursor-pointer select-none text-xs font-medium text-slate-700">
+                    <input
+                      v-model="store.config.pdm.enabled"
+                      type="checkbox"
+                      class="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
+                    >
+                    <span>自动提交到 PDM</span>
+                  </label>
+                </div>
+
+                <div class="space-y-3 pt-2 border-t border-slate-100">
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1.5">PDM 主页地址</label>
+                    <input
+                      v-model="store.config.pdm.url"
+                      type="text"
+                      class="w-full form-input font-mono text-xs"
+                      placeholder="http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/homepage"
+                    >
+                  </div>
+
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1.5">提测单目标文件夹 URL（如 2026年提测单）</label>
+                    <input
+                      v-model="store.config.pdm.folderUrl"
+                      type="text"
+                      class="w-full form-input font-mono text-xs"
+                      placeholder="粘贴 Windchill 目标文件夹页面的完整地址（含 ContainerOid 与 oid）"
+                    >
+                    <p class="mt-1 text-[11px] text-slate-400">后续切换年份目录（如 2027年提测单）时，直接复制浏览器中的 Windchill 文件夹 URL 替换即可。</p>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-4">
+                    <div>
+                      <label class="block text-xs font-semibold text-slate-700 mb-1.5">PDM 账号</label>
+                      <input
+                        v-model="store.config.pdm.username"
+                        type="text"
+                        class="w-full form-input text-xs"
+                        placeholder="PDM 登录用户名"
+                      >
+                    </div>
+                    <div>
+                      <label class="block text-xs font-semibold text-slate-700 mb-1.5">PDM 密码</label>
+                      <input
+                        v-model="store.config.pdm.password"
+                        type="password"
+                        class="w-full form-input text-xs"
+                        placeholder="PDM 登录密码（保存后加密存储）"
+                      >
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100">
+                    <div>
+                      <label class="block text-xs font-semibold text-slate-700 mb-1.5">测试类型/阶段</label>
+                      <select
+                        v-model="store.config.pdm.testStage"
+                        class="w-full form-input text-xs bg-white"
+                      >
+                        <option value="特殊订单">特殊订单</option>
+                        <option value="设计更改">设计更改</option>
+                        <option value="原型设计">原型设计</option>
+                        <option value="功能样设计">功能样设计</option>
+                        <option value="其他">其他</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="block text-xs font-semibold text-slate-700 mb-1.5">产品分类</label>
+                      <select
+                        v-model="store.config.pdm.productCategory"
+                        class="w-full form-input text-xs bg-white"
+                      >
+                        <option value="智慧病房">智慧病房</option>
+                        <option value="智慧门诊">智慧门诊</option>
+                        <option value="智慧养老">智慧养老</option>
+                        <option value="无线呼叫">无线呼叫</option>
+                        <option value="护理通讯">护理通讯</option>
+                        <option value="外贸">外贸</option>
+                        <option value="其他">其他</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="block text-xs font-semibold text-slate-700 mb-1.5">更改类型</label>
+                      <select
+                        v-model="store.config.pdm.changeType"
+                        class="w-full form-input text-xs bg-white"
+                      >
+                        <option value="计算机软件更改">计算机软件更改</option>
+                        <option value="综合更改">综合更改</option>
+                        <option value="Android系统软件更改">Android系统软件更改</option>
+                        <option value="Android应用软件更改">Android应用软件更改</option>
+                        <option value="嵌入式软件更改">嵌入式软件更改</option>
+                        <option value="硬件更改">硬件更改</option>
+                        <option value="结构更改">结构更改</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="flex items-center justify-between gap-3 pt-2">
+                    <div class="text-xs min-w-0 truncate">
+                      <span
+                        v-if="pdmTestResult"
+                        :class="pdmTestResult.ok ? 'text-emerald-600 font-medium' : 'text-red-600 font-medium'"
+                        :title="pdmTestResult.message"
+                      >
+                        {{ pdmTestResult.message }}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-indigo-600 bg-indigo-50 hover:bg-indigo-100/80 rounded-lg transition-colors border border-indigo-200/70 shrink-0 cursor-pointer disabled:opacity-60"
+                      :disabled="testingPdm"
+                      @click="onTestPdmConnection"
+                    >
+                      {{ testingPdm ? '测试中...' : '测试 PDM 连接' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <!-- ==================== Tab 4: 工具环境 (env) ==================== -->
@@ -1255,6 +1389,61 @@ const newBuildCmdValue = ref('deploy.sh')
 const showAddArtifactPathModal = ref(false)
 const newArtifactProjectName = ref('')
 const newArtifactPathValue = ref('dist')
+
+const testingPdm = ref(false)
+const pdmTestResult = ref<{ ok: boolean; message: string } | null>(null)
+
+function ensurePdmConfig() {
+  if (!store.config) return
+  if (!store.config.pdm) {
+    store.config.pdm = {
+      enabled: true,
+      url: 'http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/homepage',
+      folderUrl:
+        'http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/tcomp/infoPage?ContainerOid=OR%3Awt.pdmlink.PDMLinkProduct%3A40252576&oid=OR%3Awt.folder.SubFolder%3A177680081&u8=1',
+      username: '',
+      password: '',
+      docType: 'wt.doc.WTDocument|cn.com.ticedan',
+      testStage: '特殊订单',
+      productCategory: '智慧病房',
+      changeType: '计算机软件更改',
+    }
+  }
+}
+
+watch(visible, (open) => {
+  if (open) {
+    ensurePdmConfig()
+    pdmTestResult.value = null
+  }
+})
+
+async function onTestPdmConnection() {
+  if (!store.config) return
+  ensurePdmConfig()
+  const pdm = store.config.pdm!
+  testingPdm.value = true
+  pdmTestResult.value = null
+  try {
+    const res = await ipc.testPdm({
+      url: pdm.url,
+      folderUrl: pdm.folderUrl,
+      username: pdm.username,
+      password: pdm.password,
+    })
+    pdmTestResult.value = {
+      ok: !!res.success,
+      message: res.message || (res.success ? 'PDM 连接成功' : 'PDM 连接失败'),
+    }
+    store.showToast(pdmTestResult.value.message, res.success ? 'success' : 'error')
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e)
+    pdmTestResult.value = { ok: false, message: 'PDM 连接失败: ' + msg }
+    store.showToast(pdmTestResult.value.message, 'error')
+  } finally {
+    testingPdm.value = false
+  }
+}
 
 const configuredSvnLocations = computed(() => {
   if (!store.config) return []

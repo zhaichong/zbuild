@@ -38,6 +38,11 @@
               >
               <span>创建提测单</span>
               <span
+                v-if="store.config.form.createOrderDir && store.config.pdm?.enabled !== false"
+                class="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-50 text-indigo-600 border border-indigo-200/80"
+                :title="store.config.pdm?.username ? '打包完成后将自动提交提测单到 PDM' : '已开启 PDM 自动提交，请先在「系统设置 → 发布与上传」配置 PDM 账号密码'"
+              >→ PDM</span>
+              <span
                 class="text-[10px] text-text-3 font-normal max-w-[140px] truncate"
                 :title="store.config.orderDirPath"
               >({{ store.config.orderDirPath }})</span>
@@ -153,6 +158,28 @@
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" />
             </svg>
             <span>下载整包 (ZIP)</span>
+          </a>
+
+          <button
+            v-if="latestOrderDownloads.excelPath"
+            type="button"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors shadow-2xs cursor-pointer disabled:opacity-60"
+            :disabled="submittingToPdm"
+            title="在 PDM 中创建订单文件夹并上传此 Excel 提测单"
+            @click="onSubmitOrderToPdm"
+          >
+            <span>{{ submittingToPdm ? '提交 PDM 中...' : (latestOrderDownloads.pdmFolderUrl ? '重新提交到 PDM' : '提交到 PDM') }}</span>
+          </button>
+
+          <a
+            v-if="latestOrderDownloads.pdmFolderUrl"
+            :href="latestOrderDownloads.pdmFolderUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg transition-colors cursor-pointer"
+            title="在浏览器中打开 PDM 订单文件夹"
+          >
+            <span>打开 PDM 目录</span>
           </a>
 
           <button
@@ -574,11 +601,16 @@ function onPickerChoose(value: string) {
 }
 
 const creatingOrderDir = ref(false)
+const submittingToPdm = ref(false)
 const latestOrderDownloads = ref<{
   excelUrl?: string
   docxUrl?: string
   zipUrl?: string
+  excelPath?: string
+  orderNo?: string
+  hospitalName?: string
   folderName?: string
+  pdmFolderUrl?: string
 } | null>(null)
 
 async function onChangeOrderDir() {
@@ -665,7 +697,11 @@ async function onGenerateOrderDirManually() {
         excelUrl,
         docxUrl,
         zipUrl,
+        excelPath: res.excel || '',
+        orderNo,
+        hospitalName,
         folderName,
+        pdmFolderUrl: '',
       }
 
       store.showToast(res.message || '成功生成提测目录、Excel 提测单及 Word 升级说明', 'success')
@@ -677,6 +713,33 @@ async function onGenerateOrderDirManually() {
     store.showToast('生成提测单失败: ' + msg, 'error')
   } finally {
     creatingOrderDir.value = false
+  }
+}
+
+async function onSubmitOrderToPdm() {
+  const info = latestOrderDownloads.value
+  if (!info || !info.excelPath || !info.orderNo || !info.hospitalName) {
+    store.showToast('请先生成提测单 Excel 文件', 'warning')
+    return
+  }
+  submittingToPdm.value = true
+  try {
+    const res = await ipc.submitOrderToPdm({
+      excelPath: info.excelPath,
+      orderNo: info.orderNo,
+      hospitalName: info.hospitalName,
+    })
+    if (res && res.success) {
+      info.pdmFolderUrl = res.folderUrl || ''
+      store.showToast(res.message || '已成功提交提测单到 PDM', 'success')
+    } else {
+      store.showToast('提交到 PDM 失败: ' + (res?.message || '未知错误'), 'error')
+    }
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e)
+    store.showToast('提交到 PDM 失败: ' + msg, 'error')
+  } finally {
+    submittingToPdm.value = false
   }
 }
 </script>

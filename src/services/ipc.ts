@@ -139,6 +139,30 @@ export const ipc = {
   ): Promise<{ success: boolean; message: string; dir?: string; excel?: string }> =>
     webApi.createOrderDir(payload),
 
+  testPdm: (payload: {
+    url?: string
+    folderUrl?: string
+    username?: string
+    password?: string
+  }): Promise<{ success: boolean; title?: string; folderOid?: string; containerOid?: string; message: string }> =>
+    webApi.testPdm(payload),
+
+  submitOrderToPdm: (payload: {
+    excelPath: string
+    orderNo: string
+    hospitalName: string
+    pdm?: Record<string, unknown>
+  }): Promise<{
+    success: boolean
+    folderOid?: string
+    folderName?: string
+    folderExisted?: boolean
+    folderUrl?: string
+    docName?: string
+    fileName?: string
+    message: string
+  }> => webApi.submitOrderToPdm(payload),
+
   recordToolUsage: (toolId: string): Promise<{ success: boolean }> =>
     webApi.recordToolUsage(toolId),
 

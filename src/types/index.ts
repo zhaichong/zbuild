@@ -69,6 +69,18 @@ export interface SvnLocationItem {
   username?: string
 }
 
+export interface PdmConfig {
+  enabled: boolean
+  url: string
+  folderUrl: string
+  username: string
+  password: string
+  docType?: string
+  testStage?: string
+  productCategory?: string
+  changeType?: string
+}
+
 export interface AppConfig {
   rootPath: string
   svnRootUrl: string
@@ -91,6 +103,7 @@ export interface AppConfig {
   uploadToServer: boolean
   localOutputDir: string
   serverUploadPaths: Record<string, string>
+  pdm?: PdmConfig
   form: FormConfig
   enableDeskPet?: boolean
   deskPetStyle?: 'pixel' | 'blob'

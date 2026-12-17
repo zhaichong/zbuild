@@ -32,6 +32,16 @@ UPGRADE_DOC_NAME = "全部升级说明.docx"
 UPGRADE_DOC_PATH = APP_DIR / UPGRADE_DOC_NAME
 DEFAULT_SVN_ROOT = "https://10.1.1.120/svn/智慧病房特殊订单"
 DEFAULT_BUILD_COMMAND = "deploy.sh"
+DEFAULT_PDM_URL = "http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/homepage"
+DEFAULT_PDM_FOLDER_URL = (
+    "http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/tcomp/infoPage"
+    "?ContainerOid=OR%3Awt.pdmlink.PDMLinkProduct%3A40252576"
+    "&oid=OR%3Awt.folder.SubFolder%3A177680081&u8=1"
+)
+DEFAULT_PDM_DOC_TYPE = "wt.doc.WTDocument|cn.com.ticedan"
+DEFAULT_PDM_TEST_STAGE = "特殊订单"
+DEFAULT_PDM_PRODUCT_CATEGORY = "智慧病房"
+DEFAULT_PDM_CHANGE_TYPE = "计算机软件更改"
 
 DEFAULT_SERVER_UPLOAD_PATHS = {
     "yarward-ntv-frontend": "/home/data/web",

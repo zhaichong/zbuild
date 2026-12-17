@@ -16,6 +16,12 @@ from core.constants import (
     DATA_DIR,
     DEFAULT_BUILD_COMMAND,
     DEFAULT_BUILD_COMMANDS,
+    DEFAULT_PDM_CHANGE_TYPE,
+    DEFAULT_PDM_DOC_TYPE,
+    DEFAULT_PDM_FOLDER_URL,
+    DEFAULT_PDM_PRODUCT_CATEGORY,
+    DEFAULT_PDM_TEST_STAGE,
+    DEFAULT_PDM_URL,
     DEFAULT_SERVER_UPLOAD_PATHS,
 )
 from core.errors import ConfigError
@@ -95,6 +101,17 @@ def default_config() -> Dict[str, Any]:
         },
         "local_output": str(DATA_DIR / "local-output"),
         "order_dir_path": "",
+        "pdm": {
+            "enabled": True,
+            "url": DEFAULT_PDM_URL,
+            "folder_url": DEFAULT_PDM_FOLDER_URL,
+            "username": "",
+            "password": "",
+            "doc_type": DEFAULT_PDM_DOC_TYPE,
+            "test_stage": DEFAULT_PDM_TEST_STAGE,
+            "product_category": DEFAULT_PDM_PRODUCT_CATEGORY,
+            "change_type": DEFAULT_PDM_CHANGE_TYPE,
+        },
         "auto_pull": True,
         "auto_install_deps": True,
         "skip_svn_commit": False,
@@ -152,6 +169,22 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         config["order_dir_path"] = raw_order_dir.strip()
     else:
         config["order_dir_path"] = ""
+
+    # Normalize pdm config
+    raw_pdm = raw.get("pdm") if isinstance(raw.get("pdm"), dict) else {}
+    config["pdm"] = {
+        "enabled": raw_pdm.get("enabled", True) is not False,
+        "url": str(raw_pdm.get("url") or DEFAULT_PDM_URL).strip(),
+        "folder_url": str(raw_pdm.get("folder_url") or raw_pdm.get("folderUrl") or DEFAULT_PDM_FOLDER_URL).strip(),
+        "username": str(raw_pdm.get("username") or "").strip(),
+        "password": str(raw_pdm.get("password") or ""),
+        "doc_type": str(raw_pdm.get("doc_type") or raw_pdm.get("docType") or DEFAULT_PDM_DOC_TYPE).strip(),
+        "test_stage": str(raw_pdm.get("test_stage") or raw_pdm.get("testStage") or DEFAULT_PDM_TEST_STAGE).strip(),
+        "product_category": str(
+            raw_pdm.get("product_category") or raw_pdm.get("productCategory") or DEFAULT_PDM_PRODUCT_CATEGORY
+        ).strip(),
+        "change_type": str(raw_pdm.get("change_type") or raw_pdm.get("changeType") or DEFAULT_PDM_CHANGE_TYPE).strip(),
+    }
 
     # Normalize project_svn_roots dict
     proj_svn_roots = config.get("project_svn_roots")

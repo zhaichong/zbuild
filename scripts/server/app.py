@@ -30,7 +30,16 @@ from server.task_manager import TaskManager
 from server.task_store import TaskStore
 from server.task_routes import register_task_routes
 from server.workspace import WorkspaceManager
-from core.constants import DEFAULT_SVN_ROOT
+from core.constants import (
+    DEFAULT_PDM_CHANGE_TYPE,
+    DEFAULT_PDM_DOC_TYPE,
+    DEFAULT_PDM_FOLDER_URL,
+    DEFAULT_PDM_PRODUCT_CATEGORY,
+    DEFAULT_PDM_TEST_STAGE,
+    DEFAULT_PDM_URL,
+    DEFAULT_SVN_ROOT,
+)
+from uploaders.pdm import PdmError, WindchillPDMClient, parse_pdm_folder_url, submit_order_to_pdm
 import server.adb_service as adb_service
 import server.svn_browser as svn_browser
 
@@ -46,6 +55,7 @@ PROFILE_CONFIG_KEYS = (
     "mode", "server", "selected_projects", "project_branches", "hospital_name", "order_no",
     "order_notes", "create_order_dir", "svn_credentials", "svn_upload_directory",
     "artifact_paths", "project_artifact_paths", "local_output", "order_dir_path", "svn_locations",
+    "pdm",
 )
 
 
@@ -71,6 +81,19 @@ def _personal_config(config: Dict[str, Any]) -> Dict[str, Any]:
             "password": server.get("password", ""),
             "port": server.get("port", 22),
         }
+    pdm = result.get("pdm")
+    if isinstance(pdm, dict):
+        result["pdm"] = {
+            "enabled": pdm.get("enabled", True) is not False,
+            "url": str(pdm.get("url") or DEFAULT_PDM_URL).strip(),
+            "folder_url": str(pdm.get("folder_url") or DEFAULT_PDM_FOLDER_URL).strip(),
+            "username": str(pdm.get("username") or "").strip(),
+            "password": pdm.get("password", ""),
+            "doc_type": str(pdm.get("doc_type") or DEFAULT_PDM_DOC_TYPE).strip(),
+            "test_stage": str(pdm.get("test_stage") or DEFAULT_PDM_TEST_STAGE).strip(),
+            "product_category": str(pdm.get("product_category") or DEFAULT_PDM_PRODUCT_CATEGORY).strip(),
+            "change_type": str(pdm.get("change_type") or DEFAULT_PDM_CHANGE_TYPE).strip(),
+        }
     return result
 
 
@@ -81,6 +104,7 @@ def _execution_config(system_config: Dict[str, Any], profile_config: Dict[str, A
     # browser's identity after profiles are enabled.
     value.pop("svn_credentials", None)
     value.pop("server", None)
+    value.pop("pdm", None)
     for key in PROFILE_CONFIG_KEYS:
         if key == "svn_locations":
             continue
@@ -146,6 +170,7 @@ def _config_view(system_public: Dict[str, Any], profile_public: Dict[str, Any]) 
     status = dict(system_public.get("secretStatus") or {})
     status["svnPassword"] = bool((profile_public.get("secretStatus") or {}).get("svnPassword"))
     status["serverPassword"] = bool((profile_public.get("secretStatus") or {}).get("serverPassword"))
+    status["pdmPassword"] = bool((profile_public.get("secretStatus") or {}).get("pdmPassword"))
     return {"config": value, "revision": profile_public.get("revision", "0"), "secretStatus": status}
 
 
@@ -199,6 +224,7 @@ def py_config_to_frontend(py: Dict[str, Any]) -> Dict[str, Any]:
         py = {}
     server = py.get("server") or {}
     svn_creds = py.get("svn_credentials") or {}
+    pdm = py.get("pdm") or {}
     tools = py.get("tools") or {}
     return {
         "rootPath": py.get("root_path", ""),
@@ -230,6 +256,17 @@ def py_config_to_frontend(py: Dict[str, Any]) -> Dict[str, Any]:
         "serverUploadPaths": py.get("server_upload_paths") or {},
         "enableDeskPet": py.get("enable_desk_pet") is not False,
         "deskPetStyle": "blob" if py.get("desk_pet_style") == "blob" else "pixel",
+        "pdm": {
+            "enabled": pdm.get("enabled", True) is not False,
+            "url": pdm.get("url") or DEFAULT_PDM_URL,
+            "folderUrl": pdm.get("folder_url") or pdm.get("folderUrl") or DEFAULT_PDM_FOLDER_URL,
+            "username": pdm.get("username", ""),
+            "password": pdm.get("password", ""),
+            "docType": pdm.get("doc_type") or pdm.get("docType") or DEFAULT_PDM_DOC_TYPE,
+            "testStage": pdm.get("test_stage") or pdm.get("testStage") or DEFAULT_PDM_TEST_STAGE,
+            "productCategory": pdm.get("product_category") or pdm.get("productCategory") or DEFAULT_PDM_PRODUCT_CATEGORY,
+            "changeType": pdm.get("change_type") or pdm.get("changeType") or DEFAULT_PDM_CHANGE_TYPE,
+        },
         "form": {
             "hospitalName": py.get("hospital_name", ""),
             "orderNo": py.get("order_no", ""),
@@ -253,6 +290,7 @@ def frontend_config_to_py(fe: Dict[str, Any]) -> Dict[str, Any]:
         artifact_paths = [s.strip() for s in artifact_paths.replace(";", ",").split(",") if s.strip()]
 
     tools = fe.get("tools") or {}
+    pdm = fe.get("pdm") or {}
     return {
         "mode": "server" if fe.get("uploadToServer") else ("local" if fe.get("uploadAfterBuild") is False else "svn"),
         "root_path": fe.get("rootPath", ""),
@@ -298,6 +336,17 @@ def frontend_config_to_py(fe: Dict[str, Any]) -> Dict[str, Any]:
         "order_notes": form.get("orderNotes", ""),
         "enable_desk_pet": fe.get("enableDeskPet") is not False,
         "desk_pet_style": fe.get("deskPetStyle", "pixel"),
+        "pdm": {
+            "enabled": pdm.get("enabled", True) is not False,
+            "url": str(pdm.get("url") or DEFAULT_PDM_URL).strip(),
+            "folder_url": str(pdm.get("folderUrl") or pdm.get("folder_url") or DEFAULT_PDM_FOLDER_URL).strip(),
+            "username": str(pdm.get("username") or "").strip(),
+            "password": pdm.get("password", ""),
+            "doc_type": str(pdm.get("docType") or pdm.get("doc_type") or DEFAULT_PDM_DOC_TYPE).strip(),
+            "test_stage": str(pdm.get("testStage") or pdm.get("test_stage") or DEFAULT_PDM_TEST_STAGE).strip(),
+            "product_category": str(pdm.get("productCategory") or pdm.get("product_category") or DEFAULT_PDM_PRODUCT_CATEGORY).strip(),
+            "change_type": str(pdm.get("changeType") or pdm.get("change_type") or DEFAULT_PDM_CHANGE_TYPE).strip(),
+        },
     }
 
 
@@ -403,7 +452,8 @@ async def handle_config_save(request: web.Request) -> web.Response:
     clear_secrets = body.get("clearSecrets", []) if isinstance(body, dict) else []
     clear_secrets = [
         {"form.svnPassword": "svn_credentials.password",
-         "form.serverPassword": "server.password"}.get(item, item)
+         "form.serverPassword": "server.password",
+         "pdm.password": "pdm.password"}.get(item, item)
         for item in clear_secrets
     ]
     py_config = frontend_config_to_py(fe_config)
@@ -631,6 +681,76 @@ async def handle_order_dir_create(request: web.Request) -> web.Response:
         if docx_path:
             res["docxDownloadUrl"] = f"/api/order-dir/download-file?path={quote(docx_path)}"
     return web.json_response(res)
+
+
+async def handle_pdm_test(request: web.Request) -> web.Response:
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        return web.json_response({"success": False, "message": "请求参数格式错误"}, status=400)
+    saved_pdm = (request.app["execution_config"](request).get("pdm") or {})
+    pdm_url = str(payload.get("url") or saved_pdm.get("url") or DEFAULT_PDM_URL).strip()
+    folder_url = str(payload.get("folderUrl") or payload.get("folder_url") or saved_pdm.get("folder_url") or DEFAULT_PDM_FOLDER_URL).strip()
+    username = str(payload.get("username") or saved_pdm.get("username") or "").strip()
+    password = payload.get("password")
+    if password in (None, "", "[configured]"):
+        password = saved_pdm.get("password") or ""
+
+    def _run():
+        target = parse_pdm_folder_url(folder_url, base_url=pdm_url)
+        client = WindchillPDMClient(target.base_url, username, str(password))
+        return client.test_connection(target.container_oid, target.folder_oid)
+
+    try:
+        res = await asyncio.get_running_loop().run_in_executor(None, _run)
+        return web.json_response(res)
+    except PdmError as exc:
+        return web.json_response({"success": False, "message": str(exc)})
+    except Exception as exc:
+        return web.json_response({"success": False, "message": f"PDM 连接测试异常: {exc}"})
+
+
+async def handle_pdm_submit_order(request: web.Request) -> web.Response:
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        return web.json_response({"success": False, "message": "请求参数格式错误"}, status=400)
+
+    exec_cfg = request.app["execution_config"](request)
+    saved_pdm = dict(exec_cfg.get("pdm") or {})
+    override_pdm = payload.get("pdm") if isinstance(payload.get("pdm"), dict) else {}
+    merged_pdm = dict(saved_pdm)
+    for k, v in override_pdm.items():
+        if k == "password" and v in (None, "", "[configured]"):
+            continue
+        if v is not None:
+            merged_pdm[k] = v
+
+    excel_raw = str(payload.get("excelPath") or payload.get("excel_path") or "").strip()
+    order_no = str(payload.get("orderNo") or payload.get("order_no") or "").strip()
+    hospital_name = str(payload.get("hospitalName") or payload.get("hospital_name") or "").strip()
+    if not excel_raw:
+        return web.json_response({"success": False, "message": "缺少提测单 Excel 文件路径"}, status=400)
+
+    resolved_excel = Path(excel_raw).resolve()
+    if not resolved_excel.is_file() or resolved_excel.suffix.lower() not in (".xlsx", ".xls"):
+        return web.json_response({"success": False, "message": f"提测单 Excel 文件不存在或格式不支持: {resolved_excel.name}"}, status=400)
+
+    order_dir_base = str(exec_cfg.get("order_dir_path") or "").strip()
+    if order_dir_base:
+        try:
+            resolved_excel.relative_to(Path(order_dir_base).resolve())
+        except ValueError:
+            return web.json_response({"success": False, "message": "提测单路径不在配置的提测目录范围内"}, status=403)
+
+    def _run():
+        return submit_order_to_pdm(merged_pdm, resolved_excel, order_no, hospital_name)
+
+    try:
+        res = await asyncio.get_running_loop().run_in_executor(None, _run)
+        return web.json_response(res)
+    except PdmError as exc:
+        return web.json_response({"success": False, "message": str(exc)})
+    except Exception as exc:
+        return web.json_response({"success": False, "message": f"提交提测单到 PDM 失败: {exc}"})
 
 
 async def handle_order_dir_download_file(request: web.Request) -> web.StreamResponse:
@@ -1140,6 +1260,8 @@ def create_app(
     app.router.add_post("/api/order-dir/create", handle_order_dir_create)
     app.router.add_get("/api/order-dir/download-file", handle_order_dir_download_file)
     app.router.add_get("/api/order-dir/download-zip", handle_order_dir_download_zip)
+    app.router.add_post("/api/pdm/test", handle_pdm_test)
+    app.router.add_post("/api/pdm/submit-order", handle_pdm_submit_order)
     app.router.add_get("/api/templates", handle_templates_list)
     app.router.add_get("/api/templates/{id}", handle_template_get)
     app.router.add_post("/api/templates", handle_template_save)

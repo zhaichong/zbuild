@@ -1,0 +1,346 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for Windchill PDM uploader, config secret storage, and pipeline integration."""
+
+import json
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from server.profile_store import ProfileStore
+from server.secrets import SECRET_MARKER, SecretCodec
+from uploaders.pdm import (
+    DEFAULT_PDM_CHANGE_TYPE,
+    DEFAULT_PDM_DOC_TYPE,
+    DEFAULT_PDM_FOLDER_URL,
+    DEFAULT_PDM_PRODUCT_CATEGORY,
+    DEFAULT_PDM_TEST_STAGE,
+    DEFAULT_PDM_URL,
+    PdmError,
+    WindchillPDMClient,
+    extract_windchill_base_url,
+    parse_pdm_folder_url,
+    submit_order_to_pdm,
+)
+
+
+class _DummyCodec(SecretCodec):
+    def encrypt(self, plaintext: str) -> str:
+        return "enc:" + plaintext
+
+    def decrypt(self, ciphertext: str) -> str:
+        assert ciphertext.startswith("enc:")
+        return ciphertext[4:]
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: str, status: int = 200):
+        self._body = body.encode("utf-8")
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class TestPdmUrlParsing(unittest.TestCase):
+    def test_extract_windchill_base_url(self):
+        self.assertEqual(
+            extract_windchill_base_url(DEFAULT_PDM_URL),
+            "http://yarwardpdm.com.cn:8080/Windchill",
+        )
+        self.assertEqual(
+            extract_windchill_base_url(DEFAULT_PDM_FOLDER_URL),
+            "http://yarwardpdm.com.cn:8080/Windchill",
+        )
+
+    def test_parse_pdm_folder_url_from_spa_hash(self):
+        target = parse_pdm_folder_url(DEFAULT_PDM_FOLDER_URL, base_url=DEFAULT_PDM_URL)
+        self.assertEqual(target.base_url, "http://yarwardpdm.com.cn:8080/Windchill")
+        self.assertEqual(target.container_oid, "OR:wt.pdmlink.PDMLinkProduct:40252576")
+        self.assertEqual(target.folder_oid, "OR:wt.folder.SubFolder:177680081")
+
+    def test_parse_pdm_folder_url_rejects_missing_oid(self):
+        with self.assertRaises(PdmError):
+            parse_pdm_folder_url("http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/homepage")
+
+
+class TestWindchillPdmClientFlow(unittest.TestCase):
+    def test_submit_order_creates_folder_uploads_cache_and_creates_ticedan_doc(self):
+        requests_seen = []
+
+        def fake_open(req, timeout=30):
+            url = req.full_url
+            body = req.data.decode("utf-8", errors="replace") if req.data else ""
+            requests_seen.append((url, body, dict(req.header_items())))
+
+            if url.endswith("/app/"):
+                return _FakeHttpResponse("<html>ok</html>")
+
+            if "/ptc1/comp/folderbrowser_table" in url:
+                return _FakeHttpResponse(
+                    'PTC.ExtJSONTableConfig.chunk ={"id":"1","fromIndex":0,"totalCount":0,"transmissionState":"OPEN","resultState":"SUCCESSFUL"};'
+                )
+
+            if "/ptc1/ds?" in url:
+                return _FakeHttpResponse(json.dumps([{
+                    "id": "1",
+                    "fromIndex": 0,
+                    "totalCount": 1,
+                    "transmissionState": "COMPLETED",
+                    "resultState": "SUCCESSFUL",
+                    "data": [{
+                        "oid": "OR:wt.folder.SubFolder:111111",
+                        "name": {"label": "2026-0001其他医院"},
+                        "type_icon": {"gui": {"text": "文件夹"}},
+                    }],
+                }]))
+
+            if "/ptc1/folder/create?" in url:
+                return _FakeHttpResponse(
+                    '<form name="mainform" method="POST" action="http://yarwardpdm.com.cn:8080/Windchill/ptc1/action?wt.reqGrp=rg1&u8=1">'
+                    '<input type="hidden" name="CSRF_NONCE" value="nonce-folder">'
+                    '<input type="hidden" name="dialogButton" value="none">'
+                    '<input type="hidden" name="operation" value="CREATE">'
+                    '<input type="hidden" name="itemTypeInstanceId" value="WCTYPE|wt.folder.SubFolder~~NEW|1">'
+                    '<input type="text" name="folder$create$OR:wt.folder.SubFolder:177680081$___name_col_name___textbox" value="">'
+                    "</form>"
+                )
+
+            if "/ptc1/action?" in url and "CreateFolderFormProcessor" in url:
+                return _FakeHttpResponse(
+                    '<script>var created = "OR:wt.folder.SubFolder:999888";</script>'
+                )
+
+            if "/servlet/GetCacheDescriptorServlet?" in url:
+                return _FakeHttpResponse(
+                    "{'uploadUrl':'http://yarwardpdm.com.cn:8080/Windchill/servlet/WindchillGW/upload','masterUrl':'http://yarwardpdm.com.cn:8080/Windchill/servlet/WindchillGW','cacheDescriptors':['123:456:20']}"
+                )
+
+            if "/servlet/WindchillGW/upload" in url:
+                return _FakeHttpResponse(
+                    '<html><form>'
+                    '<input type="hidden" name="uploadFeedback" value="">'
+                    '<input type="hidden" name="dummy" value="ok">'
+                    '<input type="hidden" name="primaryFilepathInput" value="123:456:20:cached">'
+                    "</form></html>"
+                )
+
+            if "/ptc1/document/create?" in url:
+                return _FakeHttpResponse(
+                    '<form name="mainform" method="POST" action="http://yarwardpdm.com.cn:8080/Windchill/ptc1/action?wt.reqGrp=rg2&u8=1">'
+                    '<input type="hidden" name="CSRF_NONCE" value="nonce-doc">'
+                    '<input type="hidden" name="dialogButton" value="none">'
+                    '<input type="hidden" name="operation" value="CREATE">'
+                    '<input type="hidden" name="itemTypeInstanceId" value="WCTYPE|wt.doc.WTDocument~~NEW|2">'
+                    '<select id="createType" name="doc$create$___createType___combobox"><option value="wt.doc.WTDocument|cn.com.ticedan">提测单</option></select>'
+                    '<input type="file" name="___PRIMARY_FILE_wt.content.ApplicationData:999_cachedContentDescriptor___textbox">'
+                    '<input type="hidden" name="CSRF_NONCE" id="CSRF_NONCE" value="">'
+                    "</form>"
+                )
+
+            if "/ptc1/tcomp/attributesTable?" in url:
+                return _FakeHttpResponse(
+                    '<input type="text" name="tcomp$attributesTable$OR:wt.folder.SubFolder:999888$___name_col_name___textbox" value="">'
+                    '<input type="radio" name="tcomp$attributesTable$___Location_col_overrideFolder___radio" value="List" checked>'
+                    '<input type="hidden" name="selectedFolderFromFolderContext" value="wt.folder.SubFolder:999888">'
+                    '<select id="ceshileixing_jieduan" name="attr$ceshileixing"><option value="特殊订单" selected>特殊订单</option></select>'
+                    '<select id="chanpinfenlei" name="attr$chanpinfenlei"><option value="智慧病房" selected>智慧病房</option></select>'
+                    '<select id="EC_Type" name="attr$EC_Type"><option value="计算机软件更改" selected>计算机软件更改</option></select>'
+                )
+
+            if "/ptc1/action?" in url and "CreateDocFormProcessor" in url:
+                return _FakeHttpResponse(
+                    '<script>var doc = "OR:wt.doc.WTDocument:777666";</script>'
+                )
+
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = fake_open
+
+        with tempfile.TemporaryDirectory() as td:
+            excel = Path(td) / "2026-2417-宣城市中心医院医院提测单.xlsx"
+            excel.write_bytes(b"PK\x03\x04fake-xlsx-content")
+
+            with patch("uploaders.pdm.urllib.request.build_opener", return_value=fake_opener):
+                res = submit_order_to_pdm(
+                    {
+                        "url": DEFAULT_PDM_URL,
+                        "folder_url": DEFAULT_PDM_FOLDER_URL,
+                        "username": "alice",
+                        "password": "secret",
+                    },
+                    excel,
+                    "2026-2417",
+                    "宣城市中心医院",
+                )
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["folderName"], "2026-2417宣城市中心医院")
+        self.assertEqual(res["folderOid"], "OR:wt.folder.SubFolder:999888")
+        self.assertFalse(res["folderExisted"])
+        self.assertEqual(res["docOid"], "OR:wt.doc.WTDocument:777666")
+        self.assertIn("OR%3Awt.folder.SubFolder%3A999888", res["folderUrl"])
+
+        # Verify folder creation POST payload
+        folder_posts = [b for u, b, _ in requests_seen if "CreateFolderFormProcessor" in u and "/ptc1/action?" in u]
+        self.assertEqual(len(folder_posts), 1)
+        folder_form = dict(urllib.parse.parse_qsl(folder_posts[0]))
+        self.assertEqual(folder_form["dialogButton"], "okButton")
+        self.assertEqual(
+            folder_form["folder$create$OR:wt.folder.SubFolder:177680081$___name_col_name___textbox"],
+            "2026-2417宣城市中心医院",
+        )
+
+        # Verify document creation POST payload
+        doc_posts = [b for u, b, _ in requests_seen if "CreateDocFormProcessor" in u and "/ptc1/action?" in u]
+        self.assertEqual(len(doc_posts), 1)
+        doc_form = dict(urllib.parse.parse_qsl(doc_posts[0]))
+        self.assertEqual(doc_form["doc$create$___createType___combobox"], DEFAULT_PDM_DOC_TYPE)
+        self.assertEqual(doc_form["attr$ceshileixing"], DEFAULT_PDM_TEST_STAGE)
+        self.assertEqual(doc_form["attr$chanpinfenlei"], DEFAULT_PDM_PRODUCT_CATEGORY)
+        self.assertEqual(doc_form["attr$EC_Type"], DEFAULT_PDM_CHANGE_TYPE)
+        self.assertEqual(doc_form["Upload_Preference"], "HTML5")
+        self.assertEqual(
+            doc_form["___PRIMARY_FILE_wt.content.ApplicationData:999_cachedContentDescriptor___textbox"],
+            "123:456:20:cached",
+        )
+        self.assertEqual(
+            doc_form["___PRIMARY_FILE_wt.content.ApplicationData:999_fileName___textbox"],
+            "2026-2417-宣城市中心医院医院提测单.xlsx",
+        )
+        self.assertEqual(
+            doc_form["tcomp$attributesTable$OR:wt.folder.SubFolder:999888$___name_col_name___textbox"],
+            "2026-2417-宣城市中心医院医院提测单",
+        )
+
+    def test_submit_order_reuses_existing_folder(self):
+        def fake_open(req, timeout=30):
+            url = req.full_url
+            if url.endswith("/app/"):
+                return _FakeHttpResponse("<html>ok</html>")
+            if "/ptc1/comp/folderbrowser_table" in url:
+                return _FakeHttpResponse(
+                    'PTC.ExtJSONTableConfig.chunk ={"id":"2","fromIndex":0,"totalCount":0,"transmissionState":"OPEN","resultState":"SUCCESSFUL"};'
+                )
+            if "/ptc1/ds?" in url:
+                return _FakeHttpResponse(json.dumps([{
+                    "id": "2",
+                    "transmissionState": "COMPLETED",
+                    "data": [{
+                        "oid": "OR:wt.folder.SubFolder:555444",
+                        "name": {"label": "2026-2417宣城市中心医院"},
+                        "type_icon": {"gui": {"text": "文件夹"}},
+                    }],
+                }]))
+            if "/ptc1/folder/create?" in url:
+                raise AssertionError("Should not create folder when it already exists")
+            if "/servlet/GetCacheDescriptorServlet?" in url:
+                return _FakeHttpResponse(
+                    "{'uploadUrl':'http://yarwardpdm.com.cn:8080/Windchill/servlet/WindchillGW/upload','masterUrl':'http://yarwardpdm.com.cn:8080/Windchill/servlet/WindchillGW','cacheDescriptors':['1:2:3']}"
+                )
+            if "/servlet/WindchillGW/upload" in url:
+                return _FakeHttpResponse(
+                    '<form><input name="uploadFeedback" value=""><input name="a" value="b"><input name="c" value="1:2:3"></form>'
+                )
+            if "/ptc1/document/create?" in url:
+                return _FakeHttpResponse(
+                    '<form name="mainform" method="POST" action="http://yarwardpdm.com.cn:8080/Windchill/ptc1/action?u8=1">'
+                    '<input type="hidden" name="CSRF_NONCE" value="nonce-doc">'
+                    '<input type="hidden" name="itemTypeInstanceId" value="WCTYPE|wt.doc.WTDocument~~NEW|2">'
+                    '<select id="createType" name="ct"><option value="wt.doc.WTDocument|cn.com.ticedan">提测单</option></select>'
+                    '<input type="file" name="___PRIMARY_FILE_wt.content.ApplicationData:1_cachedContentDescriptor___textbox">'
+                    "</form>"
+                )
+            if "/ptc1/tcomp/attributesTable?" in url:
+                return _FakeHttpResponse(
+                    '<input type="text" name="tcomp$___name_col_name___textbox" value="">'
+                    '<select id="ceshileixing_jieduan" name="s1"><option value="特殊订单" selected>特殊订单</option></select>'
+                    '<select id="chanpinfenlei" name="s2"><option value="智慧病房" selected>智慧病房</option></select>'
+                    '<select id="EC_Type" name="s3"><option value="计算机软件更改" selected>计算机软件更改</option></select>'
+                )
+            if "/ptc1/action?" in url:
+                return _FakeHttpResponse('<script>var ok = "OR:wt.doc.WTDocument:888";</script>')
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = fake_open
+
+        with tempfile.TemporaryDirectory() as td:
+            excel = Path(td) / "2026-2417-宣城市中心医院医院提测单.xlsx"
+            excel.write_bytes(b"fake")
+            with patch("uploaders.pdm.urllib.request.build_opener", return_value=fake_opener):
+                res = submit_order_to_pdm(
+                    {"username": "alice", "password": "secret"},
+                    excel,
+                    "2026-2417",
+                    "宣城市中心医院",
+                )
+        self.assertTrue(res["success"])
+        self.assertTrue(res["folderExisted"])
+        self.assertEqual(res["folderOid"], "OR:wt.folder.SubFolder:555444")
+
+
+class TestPdmProfileSecretPersistence(unittest.TestCase):
+    def test_pdm_password_is_encrypted_masked_and_preserved_across_saves(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = ProfileStore(Path(td), codec=_DummyCodec())
+            try:
+                initial = store.get_public("p1")
+                saved = store.save(
+                    "p1",
+                    {
+                        "pdm": {
+                            "enabled": True,
+                            "url": DEFAULT_PDM_URL,
+                            "folder_url": DEFAULT_PDM_FOLDER_URL,
+                            "username": "alice",
+                            "password": "my-pdm-secret",
+                        }
+                    },
+                    initial["revision"],
+                )
+                self.assertTrue(saved["secretStatus"]["pdmPassword"])
+                self.assertEqual(saved["config"]["pdm"]["password"], SECRET_MARKER)
+                self.assertEqual(
+                    store.get_execution_config("p1")["pdm"]["password"],
+                    "my-pdm-secret",
+                )
+
+                # Saving again with [configured] preserves encrypted password
+                saved2 = store.save(
+                    "p1",
+                    {
+                        "pdm": {
+                            "enabled": True,
+                            "url": DEFAULT_PDM_URL,
+                            "folder_url": "http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/tcomp/infoPage?ContainerOid=OR%3Awt.pdmlink.PDMLinkProduct%3A40252576&oid=OR%3Awt.folder.SubFolder%3A999&u8=1",
+                            "username": "alice",
+                            "password": SECRET_MARKER,
+                        }
+                    },
+                    saved["revision"],
+                )
+                self.assertTrue(saved2["secretStatus"]["pdmPassword"])
+                self.assertEqual(
+                    store.get_execution_config("p1")["pdm"]["password"],
+                    "my-pdm-secret",
+                )
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

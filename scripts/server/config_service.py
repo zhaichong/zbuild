@@ -77,6 +77,7 @@ class WebConfigService:
             "secretStatus": {
                 "svnPassword": "svn_credentials.password" in secret_paths,
                 "serverPassword": "server.password" in secret_paths,
+                "pdmPassword": "pdm.password" in secret_paths,
             },
         }
 

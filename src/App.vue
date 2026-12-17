@@ -491,6 +491,11 @@ function buildPayload(onlyFailed = false): RunPayload {
     config: rawConfig,
     projects: selectedList,
     mode: store.mode,
+    hospitalName: store.config?.form?.hospitalName || '',
+    orderNo: store.config?.form?.orderNo || '',
+    orderNotes: store.config?.form?.orderNotes || '',
+    createOrderDir: !!store.config?.form?.createOrderDir,
+    uploadToPdm: !!store.config?.form?.uploadToPdm,
   }
 }
 
@@ -681,6 +686,7 @@ const defaultConfig: AppConfig = {
     orderNo: '',
     orderNotes: '',
     createOrderDir: false,
+    uploadToPdm: false,
     svnUsername: '',
     svnPassword: '',
     serverAddress: '',

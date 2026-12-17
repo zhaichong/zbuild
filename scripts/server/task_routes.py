@@ -64,7 +64,7 @@ async def create_task(request: web.Request) -> web.Response:
         safe_request = {
             key: payload[key] for key in (
                 "hospitalName", "orderNo", "orderNotes", "mode",
-                "createOrderDir", "uploadAfterBuild", "uploadToServer",
+                "createOrderDir", "uploadToPdm", "uploadAfterBuild", "uploadToServer",
             ) if key in payload
         }
         safe_request["projects"] = safe_projects

@@ -53,6 +53,7 @@ export interface FormConfig {
   orderNo: string
   orderNotes?: string
   createOrderDir?: boolean
+  uploadToPdm?: boolean
   svnUsername: string
   svnPassword: string
   serverAddress: string

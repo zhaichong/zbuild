@@ -865,18 +865,13 @@
                   <div class="flex items-center gap-2">
                     <span class="w-2 h-2 rounded-full bg-indigo-500" />
                     <div>
-                      <h4 class="text-xs font-semibold text-slate-800">PDM 提测单自动提交 (Windchill)</h4>
-                      <p class="text-[11px] text-slate-400">勾选「创建提测单」并打包成功后，自动在 PDM 创建「订单号+医院名称」文件夹并上传 Excel 提测单</p>
+                      <h4 class="text-xs font-semibold text-slate-800">PDM 提测单提交配置 (Windchill)</h4>
+                      <p class="text-[11px] text-slate-400">配置 PDM 地址、目标年份文件夹与账号密码；实际是否上传由主界面「上传到 PDM」独立开关按需控制</p>
                     </div>
                   </div>
-                  <label class="inline-flex items-center gap-2 cursor-pointer select-none text-xs font-medium text-slate-700">
-                    <input
-                      v-model="store.config.pdm.enabled"
-                      type="checkbox"
-                      class="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
-                    >
-                    <span>自动提交到 PDM</span>
-                  </label>
+                  <span class="px-2 py-0.5 text-[11px] font-medium rounded-md bg-indigo-50 text-indigo-600 border border-indigo-200/70">
+                    主界面独立开关控制
+                  </span>
                 </div>
 
                 <div class="space-y-3 pt-2 border-t border-slate-100">

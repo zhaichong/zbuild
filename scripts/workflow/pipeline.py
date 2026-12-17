@@ -476,29 +476,35 @@ class Pipeline:
             record.projects = self._run_projects(enabled_projects)
             all_ok = all(pr.success for pr in record.projects)
 
-        # Auto-submit created test order Excel to PDM when build succeeded and PDM is enabled
-        if create_enabled and created_excel_path and created_excel_path.is_file() and all_ok:
+        # Auto-submit created test order Excel to PDM ONLY when explicitly enabled via uploadToPdm toggle and build succeeded
+        if "uploadToPdm" in self.config:
+            upload_to_pdm_enabled = bool(self.config.get("uploadToPdm"))
+        elif "upload_to_pdm" in self.config:
+            upload_to_pdm_enabled = bool(self.config.get("upload_to_pdm"))
+        else:
+            upload_to_pdm_enabled = bool(form_cfg.get("uploadToPdm") or form_cfg.get("upload_to_pdm"))
+
+        if create_enabled and upload_to_pdm_enabled and created_excel_path and created_excel_path.is_file() and all_ok:
             pdm_cfg = self.config.get("pdm") if isinstance(self.config.get("pdm"), dict) else {}
-            if pdm_cfg.get("enabled", True) is not False:
-                if pdm_cfg.get("username") and pdm_cfg.get("password"):
-                    try:
-                        from uploaders.pdm import submit_order_to_pdm
-                        pdm_res = submit_order_to_pdm(
-                            pdm_cfg,
-                            created_excel_path,
-                            str(order_no),
-                            str(hospital_name),
-                            log_fn=emit_log,
-                        )
-                        if pdm_res.get("folderUrl"):
-                            emit_log(f"[PDM] 文件夹链接: {pdm_res['folderUrl']}", level="info")
-                    except Exception as e:
-                        emit_log(f"[PDM] 提交提测单到 PDM 失败: {e}", level="error")
-                else:
-                    emit_log(
-                        "[PDM] 未配置 PDM 账号密码，已跳过自动提交（可在「系统设置 → 发布与上传」中配置）",
-                        level="warning",
+            if pdm_cfg.get("username") and pdm_cfg.get("password"):
+                try:
+                    from uploaders.pdm import submit_order_to_pdm
+                    pdm_res = submit_order_to_pdm(
+                        pdm_cfg,
+                        created_excel_path,
+                        str(order_no),
+                        str(hospital_name),
+                        log_fn=emit_log,
                     )
+                    if pdm_res.get("folderUrl"):
+                        emit_log(f"[PDM] 文件夹链接: {pdm_res['folderUrl']}", level="info")
+                except Exception as e:
+                    emit_log(f"[PDM] 提交提测单到 PDM 失败: {e}", level="error")
+            else:
+                emit_log(
+                    "[PDM] 已勾选「上传到 PDM」，但未配置 PDM 账号密码，已跳过上传（可在「系统设置 → 发布与上传」中配置）",
+                    level="warning",
+                )
 
         record.finished_at = time.time()
         record.success = all_ok

@@ -53,7 +53,7 @@ logger = logging.getLogger("zbuild-server")
 PROFILE_COOKIE = "zbuild_profile"
 PROFILE_CONFIG_KEYS = (
     "mode", "server", "selected_projects", "project_branches", "hospital_name", "order_no",
-    "order_notes", "create_order_dir", "svn_credentials", "svn_upload_directory",
+    "order_notes", "create_order_dir", "upload_to_pdm", "svn_credentials", "svn_upload_directory",
     "artifact_paths", "project_artifact_paths", "local_output", "order_dir_path", "svn_locations",
     "pdm",
 )
@@ -265,6 +265,7 @@ def py_config_to_frontend(py: Dict[str, Any]) -> Dict[str, Any]:
             "orderNo": py.get("order_no", ""),
             "orderNotes": py.get("order_notes", ""),
             "createOrderDir": py.get("create_order_dir", False),
+            "uploadToPdm": py.get("upload_to_pdm", False),
             "svnUsername": svn_creds.get("username", ""),
             "svnPassword": svn_creds.get("password", ""),
             "serverAddress": server.get("host", ""),
@@ -293,6 +294,7 @@ def frontend_config_to_py(fe: Dict[str, Any]) -> Dict[str, Any]:
         "local_output": fe.get("localOutputDir", ""),
         "order_dir_path": fe.get("orderDirPath", ""),
         "create_order_dir": bool(form.get("createOrderDir")),
+        "upload_to_pdm": bool(form.get("uploadToPdm")),
         "build_command": (fe.get("buildCommand") or "deploy.sh").strip(),
         "build_commands": fe.get("buildCommands") or {},
         "artifact_paths": artifact_paths if artifact_paths else ["dist"],

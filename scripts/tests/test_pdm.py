@@ -342,5 +342,57 @@ class TestPdmProfileSecretPersistence(unittest.TestCase):
                 store.close()
 
 
+class TestPipelinePdmToggle(unittest.TestCase):
+    def _make_pipeline(self, order_dir: Path, *, create_order_dir: bool, upload_to_pdm: bool, build_success: bool):
+        from core.models import ProjectRunRecord
+        from workflow.pipeline import Pipeline
+
+        cfg = {
+            "mode": "local",
+            "order_dir_path": str(order_dir),
+            "createOrderDir": create_order_dir,
+            "uploadToPdm": upload_to_pdm,
+            "orderNo": "2026-2417",
+            "hospitalName": "宣城市中心医院",
+            "projects": [{"name": "demo", "path": str(order_dir), "branch": "main", "enabled": True}],
+            "pdm": {
+                "url": DEFAULT_PDM_URL,
+                "folder_url": DEFAULT_PDM_FOLDER_URL,
+                "username": "alice",
+                "password": "secret",
+            },
+        }
+        pipeline = Pipeline(cfg)
+        pipeline.history_store = MagicMock()
+        pipeline._run_projects = MagicMock(
+            return_value=[ProjectRunRecord(project_name="demo", branch="main", success=build_success)]
+        )
+        return pipeline
+
+    def test_pipeline_skips_pdm_when_upload_toggle_is_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            pipeline = self._make_pipeline(Path(td), create_order_dir=True, upload_to_pdm=False, build_success=True)
+            with patch("uploaders.pdm.submit_order_to_pdm") as mock_submit:
+                record = pipeline.run()
+            self.assertTrue(record.success)
+            mock_submit.assert_not_called()
+
+    def test_pipeline_uploads_pdm_when_toggle_on_and_build_succeeds(self):
+        with tempfile.TemporaryDirectory() as td:
+            pipeline = self._make_pipeline(Path(td), create_order_dir=True, upload_to_pdm=True, build_success=True)
+            with patch("uploaders.pdm.submit_order_to_pdm", return_value={"success": True, "folderUrl": "http://pdm/folder"}) as mock_submit:
+                record = pipeline.run()
+            self.assertTrue(record.success)
+            mock_submit.assert_called_once()
+
+    def test_pipeline_skips_pdm_when_build_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            pipeline = self._make_pipeline(Path(td), create_order_dir=True, upload_to_pdm=True, build_success=False)
+            with patch("uploaders.pdm.submit_order_to_pdm") as mock_submit:
+                record = pipeline.run()
+            self.assertFalse(record.success)
+            mock_submit.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

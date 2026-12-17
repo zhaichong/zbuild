@@ -34,18 +34,29 @@
                 v-model="store.config.form.createOrderDir"
                 type="checkbox"
                 class="w-4 h-4 accent-primary rounded cursor-pointer shrink-0"
-                @change="scheduleAutoSave"
+                @change="onToggleCreateOrderDir"
               >
               <span>创建提测单</span>
-              <span
-                v-if="store.config.form.createOrderDir && store.config.pdm?.enabled !== false"
-                class="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-50 text-indigo-600 border border-indigo-200/80"
-                :title="store.config.pdm?.username ? '打包完成后将自动提交提测单到 PDM' : '已开启 PDM 自动提交，请先在「系统设置 → 发布与上传」配置 PDM 账号密码'"
-              >→ PDM</span>
               <span
                 class="text-[10px] text-text-3 font-normal max-w-[140px] truncate"
                 :title="store.config.orderDirPath"
               >({{ store.config.orderDirPath }})</span>
+            </label>
+
+            <label
+              class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-xs font-medium select-none cursor-pointer transition-colors"
+              :class="store.config.form.uploadToPdm
+                ? 'bg-indigo-50 border-indigo-300 text-indigo-700'
+                : 'bg-white border-border text-text-2 hover:border-indigo-300 hover:text-indigo-600'"
+              :title="store.config.pdm?.username ? '开启后，打包成功或点击「手动生成提测目录」时会同步上传提测单到 PDM（多次打包时可关闭以免重复上传）' : '开启后将上传提测单到 PDM，请先在「系统设置 → 发布与上传」配置 PDM 账号密码'"
+            >
+              <input
+                v-model="store.config.form.uploadToPdm"
+                type="checkbox"
+                class="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer shrink-0"
+                @change="onToggleUploadToPdm"
+              >
+              <span>上传到 PDM</span>
             </label>
 
             <!-- 更改目录按钮 -->
@@ -705,6 +716,9 @@ async function onGenerateOrderDirManually() {
       }
 
       store.showToast(res.message || '成功生成提测目录、Excel 提测单及 Word 升级说明', 'success')
+      if (store.config.form.uploadToPdm && res.excel) {
+        await onSubmitOrderToPdm()
+      }
     } else {
       store.showToast('生成提测单失败: ' + (res?.message || '未知错误'), 'error')
     }
@@ -714,6 +728,22 @@ async function onGenerateOrderDirManually() {
   } finally {
     creatingOrderDir.value = false
   }
+}
+
+function onToggleCreateOrderDir() {
+  if (!store.config?.form) return
+  if (!store.config.form.createOrderDir) {
+    store.config.form.uploadToPdm = false
+  }
+  scheduleAutoSave()
+}
+
+function onToggleUploadToPdm() {
+  if (!store.config?.form) return
+  if (store.config.form.uploadToPdm) {
+    store.config.form.createOrderDir = true
+  }
+  scheduleAutoSave()
 }
 
 async function onSubmitOrderToPdm() {

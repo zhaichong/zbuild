@@ -29,6 +29,7 @@ from server.security import PinnedResolver, assert_origin_allowed, resolve_safe_
 from server.task_manager import TaskManager
 from server.task_store import TaskStore
 from server.task_routes import register_task_routes
+from server.pdm_open_api import register_pdm_open_api_routes
 from server.workspace import WorkspaceManager
 from core.constants import (
     DEFAULT_PDM_CHANGE_TYPE,
@@ -357,14 +358,16 @@ def _error(code: str, message: str, status: int, details: Any = None) -> web.Res
 
 @web.middleware
 async def security_middleware(request: web.Request, handler):
+    is_open_pdm = request.path.startswith("/api/open/pdm/")
     request["profile_id"] = _profile_id(request.cookies.get(PROFILE_COOKIE))
-    try:
-        assert_origin_allowed(
-            request.headers.get("Origin", ""), request.scheme, request.host,
-            request.app.get("allowed_origins", set()),
-        )
-    except ValueError as exc:
-        return _error("origin_rejected", str(exc), 403)
+    if not is_open_pdm:
+        try:
+            assert_origin_allowed(
+                request.headers.get("Origin", ""), request.scheme, request.host,
+                request.app.get("allowed_origins", set()),
+            )
+        except ValueError as exc:
+            return _error("origin_rejected", str(exc), 403)
     if request.method == "OPTIONS":
         response = web.Response(status=204)
     else:
@@ -387,7 +390,9 @@ async def security_middleware(request: web.Request, handler):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, Authorization, X-API-Key" if is_open_pdm else "Content-Type"
+    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -398,7 +403,7 @@ async def security_middleware(request: web.Request, handler):
     )
     if request.scheme == "https":
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
-    if request.cookies.get(PROFILE_COOKIE) != request["profile_id"]:
+    if not is_open_pdm and request.cookies.get(PROFILE_COOKIE) != request["profile_id"]:
         response.set_cookie(
             PROFILE_COOKIE, request["profile_id"], httponly=True, samesite="Lax",
             secure=request.scheme == "https", max_age=365 * 24 * 60 * 60,
@@ -1207,7 +1212,7 @@ def create_app(
     if config_service is None and not config.path.exists():
         from core.config import load_config
         config.save(load_config(), "0")
-    app = web.Application(middlewares=[security_middleware], client_max_size=1024 * 1024)
+    app = web.Application(middlewares=[security_middleware], client_max_size=50 * 1024 * 1024)
     app["task_store"] = store
     app["task_manager"] = manager
     app["workspace"] = workspace_service
@@ -1276,6 +1281,7 @@ def create_app(
     app.router.add_post("/api/adb/install", handle_adb_install)
 
     register_task_routes(app)
+    register_pdm_open_api_routes(app)
 
     # Static assets and SPA fallback
     app.router.add_get("/{tail:.*}", handle_static_spa)

@@ -869,9 +869,20 @@
                       <p class="text-[11px] text-slate-400">配置 PDM 地址、目标年份文件夹与账号密码；实际是否上传由主界面「上传到 PDM」独立开关按需控制</p>
                     </div>
                   </div>
-                  <span class="px-2 py-0.5 text-[11px] font-medium rounded-md bg-indigo-50 text-indigo-600 border border-indigo-200/70">
-                    主界面独立开关控制
-                  </span>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <a
+                      href="/api/open/pdm/docs"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="px-2 py-0.5 text-[11px] font-medium rounded-md bg-white text-indigo-600 border border-indigo-200 hover:bg-indigo-50 transition-colors"
+                      title="打开 PDM 开放 API 文档（可分享给其他同学或系统接入）"
+                    >
+                      开放 API 文档 ↗
+                    </a>
+                    <span class="px-2 py-0.5 text-[11px] font-medium rounded-md bg-indigo-50 text-indigo-600 border border-indigo-200/70">
+                      主界面独立开关控制
+                    </span>
+                  </div>
                 </div>
 
                 <div class="space-y-3 pt-2 border-t border-slate-100">

@@ -380,14 +380,18 @@
       @choose="onPickerChoose"
     />
 
-    <!-- 模块专属独立配置弹窗 -->
+    <!-- 模块专属独立配置弹窗 (按需异步加载) -->
     <OrderDeploySettingsDialog
+      v-if="settingsDialogMounted"
       ref="settingsDialogRef"
       @saved="onSettingsSaved"
     />
 
-    <!-- 代码/文本文件内嵌快速预览弹窗 (支持 SQL, TXT, LOG, JSON, MD 等) -->
-    <FilePreviewDialog ref="previewDialogRef" />
+    <!-- 代码/文本文件内嵌快速预览弹窗 (支持 SQL, TXT, LOG, JSON, MD 等，按需异步加载) -->
+    <FilePreviewDialog
+      v-if="previewDialogMounted"
+      ref="previewDialogRef"
+    />
 
     <!-- 部署二次确认弹窗 -->
     <teleport to="body">
@@ -444,7 +448,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, reactive } from 'vue'
+import { ref, computed, defineAsyncComponent, nextTick, onMounted, reactive, watch } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { ipc } from '@/services/ipc'
 import type { SvnTreeNode, SvnLocationItem } from '@/types'
@@ -452,13 +456,20 @@ import PipelineView from '@/components/PipelineView.vue'
 import LogViewer from '@/components/LogViewer.vue'
 import PickerDialog from '@/components/PickerDialog.vue'
 import TreeNodeRow from '@/components/TreeNodeRow.vue'
-import OrderDeploySettingsDialog from '@/components/OrderDeploySettingsDialog.vue'
-import FilePreviewDialog from '@/components/FilePreviewDialog.vue'
+import type OrderDeploySettingsDialogType from '@/components/OrderDeploySettingsDialog.vue'
+import type FilePreviewDialogType from '@/components/FilePreviewDialog.vue'
+
+const OrderDeploySettingsDialog = defineAsyncComponent(() => import('@/components/OrderDeploySettingsDialog.vue'))
+const FilePreviewDialog = defineAsyncComponent(() => import('@/components/FilePreviewDialog.vue'))
 
 const store = useAppStore()
 const activeSideTab = ref<'pipeline' | 'logs'>('pipeline')
-const settingsDialogRef = ref<InstanceType<typeof OrderDeploySettingsDialog> | null>(null)
-const previewDialogRef = ref<InstanceType<typeof FilePreviewDialog> | null>(null)
+const settingsDialogMounted = ref(false)
+const pendingOpenSettingsDialog = ref(false)
+const settingsDialogRef = ref<InstanceType<typeof OrderDeploySettingsDialogType> | null>(null)
+const previewDialogMounted = ref(false)
+const pendingPreviewOptions = ref<{ fileName: string; filePath: string; content: string; size?: number } | null>(null)
+const previewDialogRef = ref<InstanceType<typeof FilePreviewDialogType> | null>(null)
 
 const currentSvnUrl = ref('')
 const hospitalName = ref('')
@@ -518,26 +529,45 @@ const computedOrderSvnUrl = computed(() => {
   return `${root}/${hospitalName.value.trim()}/${orderNo.value.trim()}`
 })
 
-const selectedCount = computed(() => {
-  return flatList.value.filter((e) => e.kind === 'file' && selectedMap[e.id]).length
-})
+const fileNodes = computed(() => flatList.value.filter((e) => e.kind === 'file'))
+const dirNodes = computed(() => flatList.value.filter((e) => e.kind === 'dir'))
 
 const selectedPackagesList = computed(() => {
-  return flatList.value
-    .filter((e) => e.kind === 'file' && selectedMap[e.id])
-    .map((e) => ({
+  const out: Array<{
+    id: string
+    name: string
+    relativePath: string
+    matchedProjectName?: string
+    targetPath: string
+  }> = []
+  const files = fileNodes.value
+  for (let i = 0; i < files.length; i++) {
+    const e = files[i]
+    if (!selectedMap[e.id]) continue
+    out.push({
       id: e.id,
       name: e.name,
       relativePath: e.relativePath,
       matchedProjectName: e.matchedProjectName,
-      targetPath: customTargetPaths[e.id] || e.matchedServerPath || packageUploadPaths.value[e.matchedProjectName || ''] || '/home/data/web',
-    }))
+      targetPath:
+        customTargetPaths[e.id] ||
+        e.matchedServerPath ||
+        packageUploadPaths.value[e.matchedProjectName || ''] ||
+        '/home/data/web',
+    })
+  }
+  return out
 })
 
+const selectedCount = computed(() => selectedPackagesList.value.length)
+
 const isAllExpanded = computed(() => {
-  const dirNodes = flatList.value.filter((e) => e.kind === 'dir')
-  if (dirNodes.length === 0) return false
-  return dirNodes.every((n) => expandedKeys[n.id])
+  const dirs = dirNodes.value
+  if (dirs.length === 0) return false
+  for (let i = 0; i < dirs.length; i++) {
+    if (!expandedKeys[dirs[i].id]) return false
+  }
+  return true
 })
 
 function getAccountStorageKey(username?: string) {
@@ -548,21 +578,23 @@ function getAccountStorageKey(username?: string) {
 function savePluginConfig() {
   const personalLocs = moduleSvnLocations.value.filter((l) => !l.isSystem)
   const accountKey = getAccountStorageKey(svnUsername.value)
-  localStorage.setItem(accountKey, JSON.stringify(personalLocs))
-
-  const data = {
-    svnLocations: moduleSvnLocations.value,
-    currentSvnUrl: currentSvnUrl.value,
-    hospitalName: hospitalName.value,
-    orderNo: orderNo.value,
-    svnUsername: svnUsername.value,
-    svnPassword: svnPassword.value,
-    serverAddress: serverAddress.value,
-    serverUsername: serverUsername.value,
-    serverPassword: serverPassword.value,
-    packageUploadPaths: packageUploadPaths.value,
+  try {
+    localStorage.setItem(accountKey, JSON.stringify(personalLocs))
+    // Persist non-secret settings only; keep svnPassword and serverPassword strictly in memory for the current session
+    const data = {
+      svnLocations: moduleSvnLocations.value,
+      currentSvnUrl: currentSvnUrl.value,
+      hospitalName: hospitalName.value,
+      orderNo: orderNo.value,
+      svnUsername: svnUsername.value,
+      serverAddress: serverAddress.value,
+      serverUsername: serverUsername.value,
+      packageUploadPaths: packageUploadPaths.value,
+    }
+    localStorage.setItem('zbuild_order_deploy_config', JSON.stringify(data))
+  } catch (e) {
+    console.warn('Failed to save order deploy config to localStorage:', e)
   }
-  localStorage.setItem('zbuild_order_deploy_config', JSON.stringify(data))
 }
 
 function loadPluginConfig() {
@@ -588,18 +620,23 @@ function loadPluginConfig() {
   const rawUserLocs = localStorage.getItem(accountKey)
   if (rawUserLocs) {
     try {
-      userLocs = JSON.parse(rawUserLocs)
-    } catch {}
+      const parsedUserLocs = JSON.parse(rawUserLocs)
+      if (Array.isArray(parsedUserLocs)) userLocs = parsedUserLocs
+    } catch {
+      // ignore corrupted account locations
+    }
   } else {
     const legacyRaw = localStorage.getItem('zbuild_order_deploy_config')
     if (legacyRaw) {
       try {
         const parsed = JSON.parse(legacyRaw)
-        const legacyList: SvnLocationItem[] = parsed.svnLocations || []
+        const legacyList: SvnLocationItem[] = Array.isArray(parsed.svnLocations) ? parsed.svnLocations : []
         userLocs = legacyList.filter(
           (l) => !l.isSystem && l.id !== 'loc-default' && l.url !== 'https://10.1.1.120/svn/智慧病房特殊订单'
         )
-      } catch {}
+      } catch {
+        // ignore corrupted legacy config
+      }
     }
   }
 
@@ -610,25 +647,66 @@ function loadPluginConfig() {
   if (raw) {
     try {
       const parsed = JSON.parse(raw)
+      // Scrub any legacy plaintext passwords from localStorage immediately
+      if ('svnPassword' in parsed || 'serverPassword' in parsed) {
+        delete parsed.svnPassword
+        delete parsed.serverPassword
+        try {
+          localStorage.setItem('zbuild_order_deploy_config', JSON.stringify(parsed))
+        } catch {
+          // ignore rewrite failure
+        }
+      }
       currentSvnUrl.value = parsed.currentSvnUrl || moduleSvnLocations.value[0]?.url || systemLocs[0].url
       hospitalName.value = parsed.hospitalName || ''
       orderNo.value = parsed.orderNo || ''
       svnUsername.value = store.config?.form?.svnUsername || parsed.svnUsername || ''
-      svnPassword.value = store.config?.form?.svnPassword || parsed.svnPassword || ''
       serverAddress.value = parsed.serverAddress || '192.168.31.202'
       serverUsername.value = parsed.serverUsername || 'yahua'
-      serverPassword.value = parsed.serverPassword || ''
       packageUploadPaths.value = parsed.packageUploadPaths || {}
       return
-    } catch {}
+    } catch {
+      // ignore corrupted config
+    }
   }
 
   currentSvnUrl.value = systemLocs[0].url
 }
 
-function openSettings() {
+watch(settingsDialogRef, (inst) => {
+  if (inst && pendingOpenSettingsDialog.value) {
+    pendingOpenSettingsDialog.value = false
+    inst.open({ svnPassword: svnPassword.value, serverPassword: serverPassword.value })
+  }
+})
+
+watch(previewDialogRef, (inst) => {
+  if (inst && pendingPreviewOptions.value) {
+    const opts = pendingPreviewOptions.value
+    pendingPreviewOptions.value = null
+    inst.show(opts)
+  }
+})
+
+async function openSettings() {
+  settingsDialogMounted.value = true
+  await nextTick()
   if (settingsDialogRef.value) {
-    settingsDialogRef.value.open()
+    pendingOpenSettingsDialog.value = false
+    settingsDialogRef.value.open({ svnPassword: svnPassword.value, serverPassword: serverPassword.value })
+  } else {
+    pendingOpenSettingsDialog.value = true
+  }
+}
+
+async function openPreviewDialog(options: { fileName: string; filePath: string; content: string; size?: number }) {
+  previewDialogMounted.value = true
+  await nextTick()
+  if (previewDialogRef.value) {
+    pendingPreviewOptions.value = null
+    previewDialogRef.value.show(options)
+  } else {
+    pendingPreviewOptions.value = options
   }
 }
 
@@ -818,9 +896,9 @@ async function onOpenFile(node: SvnTreeNode) {
     })
 
     if (res.success) {
-      if (res.isText && res.content !== undefined && previewDialogRef.value) {
+      if (res.isText && res.content !== undefined) {
         // 代码与文本文件 (如 .sql, .txt, .md, .json, .log 等): 内置弹窗查看
-        previewDialogRef.value.show({
+        await openPreviewDialog({
           fileName: node.name,
           filePath: res.filePath || '',
           content: res.content,
@@ -851,37 +929,53 @@ function toggleExpand(id: string) {
 
 function toggleExpandAll() {
   const next = !isAllExpanded.value
-  flatList.value.forEach((node) => {
-    if (node.kind === 'dir') {
-      expandedKeys[node.id] = next
-    }
-  })
+  const dirs = dirNodes.value
+  for (let i = 0; i < dirs.length; i++) {
+    expandedKeys[dirs[i].id] = next
+  }
 }
 
 function toggleNodeSelect(node: SvnTreeNode, checked: boolean) {
-  selectedMap[node.id] = checked
+  if (checked) {
+    selectedMap[node.id] = true
+  } else {
+    delete selectedMap[node.id]
+  }
 }
 
 function selectOnlyNode(node: SvnTreeNode) {
-  flatList.value.forEach((n) => {
-    selectedMap[n.id] = n.id === node.id
-  })
+  for (const id of Object.keys(selectedMap)) {
+    if (id !== node.id && selectedMap[id]) {
+      delete selectedMap[id]
+    }
+  }
+  selectedMap[node.id] = true
 }
 
 function selectAll(checked: boolean) {
-  flatList.value.forEach((n) => {
-    if (n.kind === 'file') {
-      selectedMap[n.id] = checked
+  if (!checked) {
+    for (const id of Object.keys(selectedMap)) {
+      delete selectedMap[id]
     }
-  })
+    return
+  }
+  const files = fileNodes.value
+  for (let i = 0; i < files.length; i++) {
+    selectedMap[files[i].id] = true
+  }
 }
 
 function smartSelectFrontend() {
-  flatList.value.forEach((n) => {
-    if (n.kind === 'file') {
-      selectedMap[n.id] = Boolean(n.isFrontendPackage)
+  for (const id of Object.keys(selectedMap)) {
+    delete selectedMap[id]
+  }
+  const files = fileNodes.value
+  for (let i = 0; i < files.length; i++) {
+    const n = files[i]
+    if (n.isFrontendPackage) {
+      selectedMap[n.id] = true
     }
-  })
+  }
 }
 
 function updateTargetPath(nodeId: string, path: string) {

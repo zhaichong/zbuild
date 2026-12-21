@@ -105,16 +105,17 @@
             </div>
           </div>
 
-          <!-- Branch List Container -->
+          <!-- Windowed Branch List Container -->
           <div
             ref="listRef"
-            class="flex-1 overflow-y-auto p-1.5 space-y-0.5 text-xs font-mono select-none"
+            class="flex-1 overflow-y-auto p-1.5 text-xs font-mono select-none"
             style="max-height: 240px;"
+            @scroll="onListScroll"
           >
             <!-- Exact/Custom Input Option if not found in list -->
             <div
               v-if="canUseCustomBranch"
-              class="px-2.5 py-1.5 rounded-lg cursor-pointer flex items-center justify-between text-blue-600 bg-blue-50/70 hover:bg-blue-100/80 transition-colors font-bold"
+              class="px-2.5 py-1.5 mb-0.5 rounded-lg cursor-pointer flex items-center justify-between text-blue-600 bg-blue-50/70 hover:bg-blue-100/80 transition-colors font-bold"
               @click="selectBranch(searchQuery.trim())"
             >
               <div class="flex items-center gap-1.5 truncate">
@@ -124,25 +125,33 @@
               <span class="text-[10px] text-blue-500 uppercase font-sans font-bold">回车确认</span>
             </div>
 
-            <!-- Filtered Branches -->
+            <!-- Top Spacer for Virtualization -->
             <div
-              v-for="(item, idx) in filteredBranches"
-              :key="item"
-              class="px-2.5 py-1.5 rounded-lg cursor-pointer flex items-center justify-between transition-colors"
+              v-if="topSpacerPx > 0"
+              :style="{ height: topSpacerPx + 'px' }"
+              aria-hidden="true"
+            />
+
+            <!-- Windowed Filtered Branches -->
+            <div
+              v-for="item in visibleBranches"
+              :key="item.name"
+              class="px-2.5 rounded-lg cursor-pointer flex items-center justify-between transition-colors"
+              :style="{ height: ROW_HEIGHT + 'px' }"
               :class="[
-                item === modelValue
+                item.name === modelValue
                   ? 'bg-blue-50 text-blue-700 font-extrabold'
-                  : highlightedIndex === idx
+                  : highlightedIndex === item.idx
                     ? 'bg-slate-100 text-slate-900 font-bold'
                     : 'text-slate-700 hover:bg-slate-50 hover:text-slate-900 font-medium'
               ]"
-              @mouseenter="highlightedIndex = idx"
-              @click="selectBranch(item)"
+              @mouseenter="highlightedIndex = item.idx"
+              @click="selectBranch(item.name)"
             >
               <div class="flex items-center gap-2 min-w-0 flex-1">
                 <!-- Checkmark for selected item -->
                 <svg
-                  v-if="item === modelValue"
+                  v-if="item.name === modelValue"
                   class="w-3.5 h-3.5 text-blue-600 shrink-0"
                   fill="none"
                   stroke="currentColor"
@@ -162,20 +171,27 @@
 
                 <span
                   class="truncate"
-                  :title="item"
-                  v-html="highlightMatch(item, searchQuery)"
+                  :title="item.name"
+                  v-html="item.highlightedHtml"
                 />
               </div>
 
               <!-- Custom Command Badge if matches -->
               <span
-                v-if="hasCustomCommand(item)"
+                v-if="item.hasCustomCmd"
                 class="text-[10px] px-1 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-200 font-bold ml-1.5 shrink-0"
                 title="专属打包命令"
               >
                 ⚡
               </span>
             </div>
+
+            <!-- Bottom Spacer for Virtualization -->
+            <div
+              v-if="bottomSpacerPx > 0"
+              :style="{ height: bottomSpacerPx + 'px' }"
+              aria-hidden="true"
+            />
 
             <!-- Empty State -->
             <div
@@ -199,6 +215,11 @@
 
 <script setup lang="ts">
 import { ref, computed, nextTick, watch, onMounted, onUnmounted, CSSProperties } from 'vue'
+
+const ROW_HEIGHT = 30
+const VIRTUALIZE_THRESHOLD = 60
+const VIEWPORT_MAX_HEIGHT = 240
+const OVERSCAN = 10
 
 const props = withDefaults(
   defineProps<{
@@ -224,18 +245,18 @@ const isOpen = ref(false)
 const searchQuery = ref('')
 const highlightedIndex = ref(0)
 const dropdownStyle = ref<CSSProperties>({})
+const listScrollTop = ref(0)
 
 const containerRef = ref<HTMLElement | null>(null)
 const dropdownPanelRef = ref<HTMLElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
 
-// Calculate fixed position on viewport to completely bypass table overflow boundaries
 function updatePosition() {
   if (!isOpen.value || !containerRef.value) return
   const rect = containerRef.value.getBoundingClientRect()
   const viewportHeight = window.innerHeight
-  const panelHeight = 320 // estimated panel height
+  const panelHeight = 320
   const spaceBelow = viewportHeight - rect.bottom
   const spaceAbove = rect.top
 
@@ -265,7 +286,6 @@ function updatePosition() {
   }
 }
 
-// Fuzzy filter matching
 const filteredBranches = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   if (!q) return props.branches
@@ -283,34 +303,22 @@ const filteredBranches = computed(() => {
   })
 })
 
-const canUseCustomBranch = computed(() => {
-  const q = searchQuery.value.trim()
-  if (!q) return false
-  return !props.branches.some((b) => b.toLowerCase() === q.toLowerCase())
+const customCommandWildcards = computed(() => {
+  const cmds = props.customCommands
+  if (!cmds) return [] as string[]
+  return Object.keys(cmds)
+    .filter((pat) => pat.endsWith('*'))
+    .map((pat) => pat.slice(0, -1))
 })
 
 function hasCustomCommand(branch: string): boolean {
   if (!props.customCommands || !branch) return false
   if (props.customCommands[branch]) return true
-  for (const pat of Object.keys(props.customCommands)) {
-    if (pat.endsWith('*') && branch.startsWith(pat.slice(0, -1))) {
-      return true
-    }
+  const wildcards = customCommandWildcards.value
+  for (let i = 0; i < wildcards.length; i++) {
+    if (branch.startsWith(wildcards[i])) return true
   }
   return false
-}
-
-function highlightMatch(text: string, query: string): string {
-  if (!query.trim()) return escapeHtml(text)
-  const q = query.trim()
-  const idx = text.toLowerCase().indexOf(q.toLowerCase())
-  if (idx !== -1) {
-    const before = escapeHtml(text.slice(0, idx))
-    const match = escapeHtml(text.slice(idx, idx + q.length))
-    const after = escapeHtml(text.slice(idx + q.length))
-    return `${before}<mark class="bg-amber-200 text-slate-900 rounded-xs px-0.5 font-bold">${match}</mark>${after}`
-  }
-  return escapeHtml(text)
 }
 
 function escapeHtml(str: string): string {
@@ -320,6 +328,69 @@ function escapeHtml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;')
+}
+
+function highlightMatch(text: string, queryLower: string, queryLen: number): string {
+  if (!queryLen) return escapeHtml(text)
+  const idx = text.toLowerCase().indexOf(queryLower)
+  if (idx !== -1) {
+    const before = escapeHtml(text.slice(0, idx))
+    const match = escapeHtml(text.slice(idx, idx + queryLen))
+    const after = escapeHtml(text.slice(idx + queryLen))
+    return `${before}<mark class="bg-amber-200 text-slate-900 rounded-xs px-0.5 font-bold">${match}</mark>${after}`
+  }
+  return escapeHtml(text)
+}
+
+// Precompute escaped/highlighted HTML and custom command flags only when branches/query/commands change
+// (never recomputed when highlightedIndex changes on hover)
+const renderedBranches = computed(() => {
+  if (!isOpen.value) return []
+  const list = filteredBranches.value
+  const q = searchQuery.value.trim()
+  const qLower = q.toLowerCase()
+  const qLen = q.length
+  return list.map((name, idx) => ({
+    idx,
+    name,
+    highlightedHtml: highlightMatch(name, qLower, qLen),
+    hasCustomCmd: hasCustomCommand(name),
+  }))
+})
+
+const windowRange = computed(() => {
+  const total = renderedBranches.value.length
+  if (total <= VIRTUALIZE_THRESHOLD) {
+    return { start: 0, end: total }
+  }
+  const visibleCount = Math.ceil(VIEWPORT_MAX_HEIGHT / ROW_HEIGHT) + OVERSCAN * 2
+  const start = Math.max(0, Math.floor(listScrollTop.value / ROW_HEIGHT) - OVERSCAN)
+  const end = Math.min(total, start + visibleCount)
+  return { start, end }
+})
+
+const visibleBranches = computed(() => {
+  const { start, end } = windowRange.value
+  return renderedBranches.value.slice(start, end)
+})
+
+const topSpacerPx = computed(() => windowRange.value.start * ROW_HEIGHT)
+const bottomSpacerPx = computed(() => {
+  const remaining = renderedBranches.value.length - windowRange.value.end
+  return remaining > 0 ? remaining * ROW_HEIGHT : 0
+})
+
+const canUseCustomBranch = computed(() => {
+  const q = searchQuery.value.trim()
+  if (!q) return false
+  const qLower = q.toLowerCase()
+  return !props.branches.some((b) => b.toLowerCase() === qLower)
+})
+
+function onListScroll() {
+  if (listRef.value) {
+    listScrollTop.value = listRef.value.scrollTop
+  }
 }
 
 function toggleDropdown() {
@@ -334,6 +405,7 @@ function openDropdown() {
   isOpen.value = true
   searchQuery.value = ''
   highlightedIndex.value = 0
+  listScrollTop.value = 0
 
   nextTick(() => {
     updatePosition()
@@ -345,7 +417,6 @@ function openDropdown() {
     }
   })
 
-  // Listen to viewport scroll/resize to dynamically reposition
   window.addEventListener('scroll', updatePosition, true)
   window.addEventListener('resize', updatePosition)
 }
@@ -393,17 +464,22 @@ function selectHighlightedOrCustom() {
 
 function scrollHighlightedIntoView() {
   nextTick(() => {
-    if (!listRef.value) return
-    const items = listRef.value.children
-    if (items[highlightedIndex.value]) {
-      (items[highlightedIndex.value] as HTMLElement).scrollIntoView({
-        block: 'nearest',
-      })
+    const el = listRef.value
+    if (!el) return
+    const itemTop = highlightedIndex.value * ROW_HEIGHT
+    const itemBottom = itemTop + ROW_HEIGHT
+    const viewTop = el.scrollTop
+    const viewBottom = viewTop + el.clientHeight
+    if (itemTop < viewTop) {
+      el.scrollTop = itemTop
+      listScrollTop.value = el.scrollTop
+    } else if (itemBottom > viewBottom) {
+      el.scrollTop = itemBottom - el.clientHeight
+      listScrollTop.value = el.scrollTop
     }
   })
 }
 
-// Click outside handler
 function handleDocumentClick(e: MouseEvent) {
   if (!isOpen.value) return
   const target = e.target as Node
@@ -424,9 +500,10 @@ onUnmounted(() => {
   window.removeEventListener('resize', updatePosition)
 })
 
-// Reset highlight and update position when search results resize panel
 watch(searchQuery, () => {
   highlightedIndex.value = 0
+  listScrollTop.value = 0
+  if (listRef.value) listRef.value.scrollTop = 0
   nextTick(updatePosition)
 })
 </script>

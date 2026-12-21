@@ -581,6 +581,7 @@
 import { ref, computed, watch } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { ipc } from '@/services/ipc'
+import { copyText } from '@/utils/clipboard'
 import {
   fetchOrgs,
   fetchDepts,
@@ -1036,10 +1037,14 @@ function onGenerateMockData() {
   }
 }
 
-function copyResult() {
+async function copyResult() {
   if (!formattedResult.value) return
-  navigator.clipboard.writeText(formattedResult.value)
-  store.showToast('结果已复制到剪贴板', 'success')
+  const ok = await copyText(formattedResult.value)
+  if (ok) {
+    store.showToast('结果已复制到剪贴板', 'success')
+  } else {
+    store.showToast('复制失败，请手动选择复制', 'warning')
+  }
 }
 </script>
 

@@ -684,7 +684,7 @@ async function onGenerateOrderDirManually() {
   creatingOrderDir.value = true
   try {
     const enabledProjs = (store.projects || [])
-      .filter((p) => p.enabled)
+      .filter((p) => store.selectedProjects.has(p.projectName))
       .map((p) => ({
         projectName: p.projectName,
         branch: store.projectBranches[p.projectName] || p.currentBranch || '',

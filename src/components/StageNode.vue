@@ -173,7 +173,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
+import { copyText } from '@/utils/clipboard'
 import type { StepStatusType } from '@/types'
 
 const props = withDefaults(
@@ -193,16 +194,23 @@ const props = withDefaults(
 )
 
 const copied = ref(false)
+let copyTimer: ReturnType<typeof setTimeout> | null = null
 
-function onCopyMessage() {
-  if (props.message) {
-    navigator.clipboard.writeText(props.message)
+async function onCopyMessage() {
+  if (!props.message) return
+  const ok = await copyText(props.message)
+  if (ok) {
     copied.value = true
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
       copied.value = false
     }, 2000)
   }
 }
+
+onUnmounted(() => {
+  if (copyTimer) clearTimeout(copyTimer)
+})
 
 const nodeClass = computed(() => {
   switch (props.status) {

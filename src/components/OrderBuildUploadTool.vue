@@ -68,7 +68,38 @@ function queueLabel(name: string) { const state = store.projectStates[name]; if 
 function queueClass(name: string) { const status = store.projectStates[name]?.status; return status === 'done' ? 'text-emerald-600' : status === 'failed' ? 'text-red-600' : status === 'running' ? 'text-blue-600' : 'text-slate-400' }
 function stateIcon(status: StepState['status']) { return status === 'done' || status === 'skipped' ? '✓' : status === 'failed' ? '!' : status === 'running' ? '●' : '○' }
 function stateText(status: StepState['status'], message?: string) { return message || (status === 'done' ? '已完成' : status === 'failed' ? '执行失败' : status === 'running' ? '执行中' : '等待执行') }
-async function startBuild() { const config = store.config; if (!config) return; if (!hospitalName.value || !orderNo.value || !selectedProjects.value.length) return store.showToast('请先选择医院、订单号和至少一个项目', 'warning'); if (!config.form.svnUsername || !config.form.svnPassword) return store.showToast('请先在设置中配置 SVN 账号和密码', 'warning'); config.form.hospitalName = hospitalName.value; config.form.orderNo = orderNo.value; config.uploadAfterBuild = true; config.uploadToServer = false; await saveConfig(config); await startRun({ config, mode: 'svn', projects: selectedProjects.value.map((item) => ({ name: item.name, branch: item.branch, svn_leaf: item.svnLeaf, enabled: true })) }) }
+async function startBuild() {
+  const config = store.config
+  if (!config) return
+  if (!hospitalName.value || !orderNo.value || !selectedProjects.value.length) {
+    store.showToast('请先选择医院、订单号和至少一个项目', 'warning')
+    return
+  }
+  if (!config.form.svnUsername || !config.form.svnPassword) {
+    store.showToast('请先在设置中配置 SVN 账号和密码', 'warning')
+    return
+  }
+  config.form.hospitalName = hospitalName.value
+  config.form.orderNo = orderNo.value
+  config.uploadAfterBuild = true
+  config.uploadToServer = false
+  try {
+    await saveConfig(config)
+    await startRun({
+      config,
+      mode: 'svn',
+      projects: selectedProjects.value.map((item) => ({
+        name: item.name,
+        branch: item.branch,
+        svn_leaf: item.svnLeaf,
+        enabled: true,
+      })),
+    })
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    store.showToast(`启动构建失败：${msg}`, 'error')
+  }
+}
 onMounted(async () => { if (store.config && !store.projects.length) await refreshProjects() })
 </script>
 

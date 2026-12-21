@@ -88,31 +88,44 @@
                 placeholder="搜索关键词 (Ctrl+F)..."
                 class="px-2 py-0.5 rounded bg-[#313244] text-[#cdd6f4] placeholder-slate-500 border border-[#45475a] outline-none text-[11px] focus:border-blue-500 w-44"
               >
-              <span v-if="searchKeyword" class="text-[10px] text-slate-400">
+              <span v-if="lowerSearchKeyword" class="text-[10px] text-slate-400">
                 匹配: {{ matchCount }} 处
               </span>
             </div>
           </div>
 
-          <!-- Code Lines Container with line numbers -->
-          <div class="flex-1 min-h-0 overflow-auto p-3 select-text code-scrollbar">
-            <div class="table w-full border-collapse">
-              <div
-                v-for="(line, idx) in lines"
-                :key="idx"
-                class="table-row hover:bg-[#313244]/40"
-                :class="{ 'bg-yellow-500/20': searchKeyword && line.toLowerCase().includes(searchKeyword.toLowerCase()) }"
-              >
-                <!-- Line number -->
-                <span class="table-cell select-none text-right pr-4 text-[#6c7086] text-[11px] w-12 shrink-0 font-mono">
-                  {{ idx + 1 }}
-                </span>
-                <!-- Line content -->
-                <span class="table-cell whitespace-pre font-mono text-[12px] leading-relaxed text-[#cdd6f4] break-all">
-                  {{ line }}
-                </span>
-              </div>
+          <!-- Virtualized Code Lines Container with line numbers -->
+          <div
+            ref="scrollContainerRef"
+            class="flex-1 min-h-0 overflow-auto p-3 select-text code-scrollbar"
+            @scroll="onScroll"
+          >
+            <div
+              v-if="topSpacerPx > 0"
+              :style="{ height: topSpacerPx + 'px' }"
+              aria-hidden="true"
+            />
+            <div
+              v-for="item in visibleLines"
+              :key="item.idx"
+              class="flex items-center hover:bg-[#313244]/40 min-w-max"
+              :style="{ height: LINE_HEIGHT + 'px', lineHeight: LINE_HEIGHT + 'px' }"
+              :class="{ 'bg-yellow-500/20': item.matched }"
+            >
+              <!-- Line number -->
+              <span class="select-none text-right pr-4 text-[#6c7086] text-[11px] w-14 shrink-0 font-mono">
+                {{ item.idx + 1 }}
+              </span>
+              <!-- Line content -->
+              <span class="whitespace-pre font-mono text-[12px] text-[#cdd6f4]">
+                {{ item.text }}
+              </span>
             </div>
+            <div
+              v-if="bottomSpacerPx > 0"
+              :style="{ height: bottomSpacerPx + 'px' }"
+              aria-hidden="true"
+            />
           </div>
         </div>
 
@@ -136,8 +149,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, nextTick, watch, onBeforeUnmount } from 'vue'
 import { useAppStore } from '@/stores/appStore'
+import { copyText } from '@/utils/clipboard'
+
+const LINE_HEIGHT = 22
+const OVERSCAN = 30
 
 const store = useAppStore()
 const visible = ref(false)
@@ -148,17 +165,106 @@ const fileSize = ref(0)
 const searchKeyword = ref('')
 const copyStatusText = ref('复制内容')
 
+const scrollContainerRef = ref<HTMLElement | null>(null)
+const scrollTop = ref(0)
+const viewportHeight = ref(560)
+let resizeObserver: ResizeObserver | null = null
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null
+
 const lines = computed(() => {
   if (!content.value) return ['']
   return content.value.split('\n')
 })
 
+const lowerLines = computed(() => lines.value.map((l) => l.toLowerCase()))
+
 const lineCount = computed(() => lines.value.length)
 
+const lowerSearchKeyword = computed(() => searchKeyword.value.trim().toLowerCase())
+
 const matchCount = computed(() => {
-  if (!searchKeyword.value.trim()) return 0
-  const kw = searchKeyword.value.trim().toLowerCase()
-  return lines.value.filter((l) => l.toLowerCase().includes(kw)).length
+  const kw = lowerSearchKeyword.value
+  if (!kw) return 0
+  let count = 0
+  const list = lowerLines.value
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].includes(kw)) count++
+  }
+  return count
+})
+
+const windowRange = computed(() => {
+  const total = lines.value.length
+  const visibleCount = Math.ceil(viewportHeight.value / LINE_HEIGHT) + OVERSCAN * 2
+  const start = Math.max(0, Math.floor(scrollTop.value / LINE_HEIGHT) - OVERSCAN)
+  const end = Math.min(total, start + visibleCount)
+  return { start, end }
+})
+
+const visibleLines = computed(() => {
+  const rawList = lines.value
+  const lowerList = lowerLines.value
+  const kw = lowerSearchKeyword.value
+  const { start, end } = windowRange.value
+  const out: Array<{ idx: number; text: string; matched: boolean }> = []
+  for (let i = start; i < end; i++) {
+    out.push({
+      idx: i,
+      text: rawList[i],
+      matched: Boolean(kw && lowerList[i].includes(kw)),
+    })
+  }
+  return out
+})
+
+const topSpacerPx = computed(() => windowRange.value.start * LINE_HEIGHT)
+const bottomSpacerPx = computed(() => {
+  const remaining = lines.value.length - windowRange.value.end
+  return remaining > 0 ? remaining * LINE_HEIGHT : 0
+})
+
+function onScroll() {
+  if (scrollContainerRef.value) {
+    scrollTop.value = scrollContainerRef.value.scrollTop
+  }
+}
+
+function attachResizeObserver() {
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
+  const el = scrollContainerRef.value
+  if (!el) return
+  viewportHeight.value = el.clientHeight || 560
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      if (scrollContainerRef.value) {
+        viewportHeight.value = scrollContainerRef.value.clientHeight || 560
+      }
+    })
+    resizeObserver.observe(el)
+  }
+}
+
+watch(visible, (open) => {
+  if (open) {
+    scrollTop.value = 0
+    nextTick(() => {
+      if (scrollContainerRef.value) {
+        scrollContainerRef.value.scrollTop = 0
+      }
+      attachResizeObserver()
+    })
+  } else if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
+})
+
+onBeforeUnmount(() => {
+  if (resizeObserver) resizeObserver.disconnect()
+  if (copyResetTimer) clearTimeout(copyResetTimer)
 })
 
 const fileFormatTag = computed(() => {
@@ -193,20 +299,22 @@ function show(options: {
   fileSize.value = options.size || 0
   searchKeyword.value = ''
   copyStatusText.value = '复制内容'
+  scrollTop.value = 0
   visible.value = true
 }
 
 async function copyContent() {
   if (!content.value) return
-  try {
-    await navigator.clipboard.writeText(content.value)
+  const ok = await copyText(content.value)
+  if (ok) {
     copyStatusText.value = '✓ 已复制'
     store.showToast('已复制文件内容到剪贴板', 'success')
-    setTimeout(() => {
+    if (copyResetTimer) clearTimeout(copyResetTimer)
+    copyResetTimer = setTimeout(() => {
       copyStatusText.value = '复制内容'
     }, 2000)
-  } catch (err: unknown) {
-    store.showToast('复制失败: ' + String(err), 'error')
+  } else {
+    store.showToast('复制失败，请手动选择复制', 'error')
   }
 }
 

@@ -302,16 +302,6 @@ const DEFAULT_PACKAGE_UPLOAD_PATHS: Record<string, string> = {
   'zhbf-web': '/home/data/web',
 }
 
-const DEFAULT_SVN_LOCATIONS: SvnLocationItem[] = [
-  {
-    id: 'loc-default',
-    name: '特殊订单仓库',
-    url: 'https://10.1.1.120/svn/智慧病房特殊订单',
-    isDefault: true,
-    isSystem: true,
-  },
-]
-
 const localConfig = reactive({
   svnLocations: [] as SvnLocationItem[],
   currentSvnUrl: '',
@@ -346,16 +336,21 @@ function loadFromStorage() {
   const rawUserLocs = localStorage.getItem(accountKey)
   if (rawUserLocs) {
     try {
-      userLocs = JSON.parse(rawUserLocs)
-    } catch {}
+      const parsedLocs = JSON.parse(rawUserLocs)
+      if (Array.isArray(parsedLocs)) userLocs = parsedLocs
+    } catch {
+      // ignore corrupted account locations
+    }
   } else {
     // 兼容历史旧配置: 若在通用缓存中存在用户自定义源，自动迁移到当前账号
     const legacyRaw = localStorage.getItem('zbuild_order_deploy_config')
     if (legacyRaw) {
       try {
         const parsed = JSON.parse(legacyRaw)
-        userLocs = parsed.svnLocations || []
-      } catch {}
+        userLocs = Array.isArray(parsed.svnLocations) ? parsed.svnLocations : []
+      } catch {
+        // ignore corrupted legacy config
+      }
     } else if (store.config?.svnLocations && store.config.svnLocations.length > 0) {
       userLocs = JSON.parse(JSON.stringify(store.config.svnLocations))
     }
@@ -365,17 +360,24 @@ function loadFromStorage() {
     .filter((l) => l.id !== 'loc-default' && l.id !== 'default-loc' && l.name !== '默认特殊订单库' && l.name !== '特殊订单仓库')
     .map((l) => ({ ...l, isSystem: false, username: localConfig.svnUsername || '' }))
 
-  // 读取通用服务参数
+  // 读取通用服务参数 (不包含密码，并清除旧版遗留的明文密码字段)
   const raw = localStorage.getItem('zbuild_order_deploy_config')
   if (raw) {
     try {
       const parsed = JSON.parse(raw)
+      if ('svnPassword' in parsed || 'serverPassword' in parsed) {
+        delete parsed.svnPassword
+        delete parsed.serverPassword
+        try {
+          localStorage.setItem('zbuild_order_deploy_config', JSON.stringify(parsed))
+        } catch {
+          // ignore rewrite failure
+        }
+      }
       localConfig.currentSvnUrl = parsed.currentSvnUrl || store.config?.svnRootUrl || ''
       localConfig.svnUsername = localConfig.svnUsername || parsed.svnUsername || ''
-      localConfig.svnPassword = localConfig.svnPassword || parsed.svnPassword || ''
       localConfig.serverAddress = parsed.serverAddress || '192.168.31.202'
       localConfig.serverUsername = parsed.serverUsername || 'yahua'
-      localConfig.serverPassword = parsed.serverPassword || ''
       localConfig.packageUploadPaths = parsed.packageUploadPaths || { ...DEFAULT_PACKAGE_UPLOAD_PATHS }
     } catch {
       // fallback
@@ -405,8 +407,11 @@ watch(() => localConfig.svnUsername, (newVal, oldVal) => {
     const raw = localStorage.getItem(accountKey)
     if (raw) {
       try {
-        userLocs = JSON.parse(raw)
-      } catch {}
+        const parsedLocs = JSON.parse(raw)
+        if (Array.isArray(parsedLocs)) userLocs = parsedLocs
+      } catch {
+        // ignore corrupted account locations
+      }
     }
     localConfig.svnLocations = userLocs
       .filter((l) => l.id !== 'loc-default' && l.id !== 'default-loc' && l.name !== '默认特殊订单库' && l.name !== '特殊订单仓库')
@@ -467,15 +472,33 @@ function onSave() {
   // 个人目录源按 SVN 账号独立存储
   const personalLocs = localConfig.svnLocations.filter((l) => !l.isSystem)
   const accountKey = getAccountStorageKey(localConfig.svnUsername)
-  localStorage.setItem(accountKey, JSON.stringify(personalLocs))
-
-  localStorage.setItem('zbuild_order_deploy_config', JSON.stringify(localConfig))
+  try {
+    localStorage.setItem(accountKey, JSON.stringify(personalLocs))
+    // 仅持久化非敏感字段；svnPassword 与 serverPassword 仅保留在当前会话内存中
+    const sanitized = {
+      svnLocations: localConfig.svnLocations,
+      currentSvnUrl: localConfig.currentSvnUrl,
+      svnUsername: localConfig.svnUsername,
+      serverAddress: localConfig.serverAddress,
+      serverUsername: localConfig.serverUsername,
+      packageUploadPaths: localConfig.packageUploadPaths,
+    }
+    localStorage.setItem('zbuild_order_deploy_config', JSON.stringify(sanitized))
+  } catch (e) {
+    console.warn('Failed to persist order deploy settings:', e)
+  }
   emit('saved', localConfig)
   visible.value = false
   store.showToast('测试订单部署模块配置已保存', 'success')
 }
 
-function open() {
+function open(sessionSecrets?: { svnPassword?: string; serverPassword?: string }) {
+  if (sessionSecrets?.svnPassword !== undefined) {
+    localConfig.svnPassword = sessionSecrets.svnPassword
+  }
+  if (sessionSecrets?.serverPassword !== undefined) {
+    localConfig.serverPassword = sessionSecrets.serverPassword
+  }
   loadFromStorage()
   visible.value = true
 }

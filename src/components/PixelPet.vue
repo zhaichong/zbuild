@@ -20,7 +20,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import animIdle from '@/assets/pet/anim_idle.png'
 import animWalk from '@/assets/pet/anim_walk.png'
 import animWave from '@/assets/pet/anim_wave.png'
@@ -46,6 +46,8 @@ const props = withDefaults(
 
 const tempState = ref<string | null>(null)
 const sparkle = ref(false)
+let clickTimer: ReturnType<typeof setTimeout> | null = null
+let completeSparkleTimer: ReturnType<typeof setTimeout> | null = null
 
 const currentState = computed(() => tempState.value || props.state)
 
@@ -80,22 +82,30 @@ const spriteStyle = computed(() => {
 
 function handleClick() {
   if (!props.interactive) return
+  if (clickTimer !== null) {
+    clearTimeout(clickTimer)
+    clickTimer = null
+  }
   sparkle.value = true
-  if (currentState.value === 'idle') {
+  const baseState = props.state
+  if (baseState === 'idle') {
     tempState.value = 'wave'
-    setTimeout(() => {
+    clickTimer = setTimeout(() => {
       tempState.value = null
       sparkle.value = false
+      clickTimer = null
     }, 2000)
-  } else if (currentState.value === 'running') {
+  } else if (baseState === 'running') {
     tempState.value = 'gestures'
-    setTimeout(() => {
+    clickTimer = setTimeout(() => {
       tempState.value = null
       sparkle.value = false
+      clickTimer = null
     }, 1800)
   } else {
-    setTimeout(() => {
+    clickTimer = setTimeout(() => {
       sparkle.value = false
+      clickTimer = null
     }, 1500)
   }
 }
@@ -104,13 +114,20 @@ watch(
   () => props.state,
   (newVal) => {
     if (newVal === 'complete') {
+      if (completeSparkleTimer !== null) clearTimeout(completeSparkleTimer)
       sparkle.value = true
-      setTimeout(() => {
+      completeSparkleTimer = setTimeout(() => {
         sparkle.value = false
+        completeSparkleTimer = null
       }, 3000)
     }
   }
 )
+
+onUnmounted(() => {
+  if (clickTimer !== null) clearTimeout(clickTimer)
+  if (completeSparkleTimer !== null) clearTimeout(completeSparkleTimer)
+})
 </script>
 
 <style scoped>

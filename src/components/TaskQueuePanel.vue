@@ -57,15 +57,60 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useAppStore } from '@/stores/appStore'
 import { webApi } from '@/services/webApi'
 import type { ArtifactSummary, TaskStatus, TaskSummary } from '@/types'
 
+const props = withDefaults(
+  defineProps<{
+    active?: boolean
+  }>(),
+  {
+    active: true,
+  },
+)
+
+const store = useAppStore()
 const tasks = ref<TaskSummary[]>([])
 const artifacts = ref<Record<string, ArtifactSummary[]>>({})
 const loading = ref(false)
 let timer: number | undefined
 const TASK_REFRESH_INTERVAL_MS = 15_000
+
+function shouldPoll(): boolean {
+  return props.active && (typeof document === 'undefined' || !document.hidden)
+}
+
+function stopPolling() {
+  if (timer !== undefined) {
+    window.clearInterval(timer)
+    timer = undefined
+  }
+}
+
+function startPolling(immediate = false) {
+  stopPolling()
+  if (!shouldPoll()) return
+  if (immediate) {
+    loadTasks().catch(() => {})
+  }
+  timer = window.setInterval(() => {
+    if (!shouldPoll()) {
+      stopPolling()
+      return
+    }
+    loadTasks().catch(() => {})
+  }, TASK_REFRESH_INTERVAL_MS)
+}
+
+function onVisibilityChange() {
+  if (shouldPoll()) {
+    startPolling(true)
+  } else {
+    stopPolling()
+  }
+}
 
 async function loadTasks() {
   if (loading.value) return
@@ -82,9 +127,17 @@ async function loadTasks() {
         missing.push(task)
       }
     }
-    for (const task of missing.slice(0, 10)) {
-      const detail = await webApi.getTask(task.taskId)
-      artifacts.value[task.taskId] = detail.artifacts
+    if (missing.length > 0) {
+      const targets = missing.slice(0, 10)
+      const results = await Promise.allSettled(
+        targets.map((task) => webApi.getTask(task.taskId)),
+      )
+      for (let i = 0; i < results.length; i++) {
+        const res = results[i]
+        if (res.status === 'fulfilled') {
+          artifacts.value[targets[i].taskId] = res.value.artifacts
+        }
+      }
     }
   } finally {
     loading.value = false
@@ -92,8 +145,14 @@ async function loadTasks() {
 }
 
 async function cancel(taskId: string) {
-  await webApi.cancelTask(taskId)
-  await loadTasks()
+  try {
+    await webApi.cancelTask(taskId)
+    store.showToast('已请求取消任务', 'info')
+    await loadTasks()
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    store.showToast(`取消任务失败: ${msg}`, 'error')
+  }
 }
 
 function statusLabel(status: TaskStatus) {
@@ -112,9 +171,24 @@ function formatTime(value: string) {
   return new Date(value).toLocaleString('zh-CN', { hour12: false })
 }
 
+watch(
+  () => props.active,
+  (isActive) => {
+    if (isActive && shouldPoll()) {
+      startPolling(true)
+    } else {
+      stopPolling()
+    }
+  },
+)
+
 onMounted(() => {
-  loadTasks().catch(() => {})
-  timer = window.setInterval(() => loadTasks().catch(() => {}), TASK_REFRESH_INTERVAL_MS)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  startPolling(true)
 })
-onBeforeUnmount(() => window.clearInterval(timer))
+
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopPolling()
+})
 </script>

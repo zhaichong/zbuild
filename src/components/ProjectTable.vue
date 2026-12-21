@@ -39,13 +39,20 @@
         </button>
         <button
           type="button"
-          class="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer flex items-center gap-1.5 shadow-2xs"
+          class="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer flex items-center gap-1.5 shadow-2xs disabled:opacity-50"
+          :disabled="refreshingAll"
           @click="onRefreshAll"
         >
-          <svg class="w-3.5 h-3.5 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg
+            class="w-3.5 h-3.5 text-slate-400"
+            :class="{ 'animate-spin text-blue-600': refreshingAll }"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
           </svg>
-          <span>刷新全部分支</span>
+          <span>{{ refreshingAll ? '刷新中...' : '刷新全部分支' }}</span>
         </button>
       </div>
     </div>
@@ -107,18 +114,18 @@
             <td class="px-4 py-3.5">
               <div class="flex items-center gap-2">
                 <BranchSelect
-                  :model-value="store.projectBranches[project.projectName] || project.currentBranch || ''"
-                  :branches="getProjectBranches(project)"
+                  :model-value="projectRowMeta[project.projectName]?.targetBranch || ''"
+                  :branches="projectRowMeta[project.projectName]?.branches || []"
                   :project-name="project.projectName"
-                  :custom-commands="store.config?.branchBuildCommands?.[project.projectName] || {}"
+                  :custom-commands="projectRowMeta[project.projectName]?.customCommands || {}"
                   @update:model-value="(val) => onBranchSelected(project.projectName, val)"
                 />
 
                 <!-- Custom Command Flash Indicator -->
                 <span
-                  v-if="hasBranchCustomCommand(project.projectName, store.projectBranches[project.projectName] || project.currentBranch)"
+                  v-if="projectRowMeta[project.projectName]?.hasCustomCommand"
                   class="text-xs px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200 font-mono font-bold whitespace-nowrap cursor-help shrink-0"
-                  :title="'此分支已配置专属打包命令: ' + store.getEffectiveBuildCommand(project.projectName, store.projectBranches[project.projectName] || project.currentBranch)"
+                  :title="'此分支已配置专属打包命令: ' + (projectRowMeta[project.projectName]?.effectiveBuildCommand || '')"
                 >
                   ⚡
                 </span>
@@ -201,40 +208,77 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useAppStore } from '@/stores/appStore'
-import { refreshBranches } from '@/composables/useProjects'
+import { persistSelectedBranch, refreshAllBranches, refreshBranches } from '@/composables/useProjects'
 import { useAffected } from '@/composables/useAffected'
 import BranchSelect from '@/components/BranchSelect.vue'
-import type { ProjectInfo, StepStatusType } from '@/types'
+import type { StepStatusType } from '@/types'
 
 const store = useAppStore()
 const { loading, detectAffectedStaged, selectAffected } = useAffected()
 
 const refreshingProject = ref('')
+const refreshingAll = ref(false)
 
 const allSelected = computed(() => {
   return store.projects.length > 0 && store.selectedProjects.size === store.projects.length
 })
 
-function getProjectBranches(project: ProjectInfo): string[] {
-  if (project.branches && project.branches.length > 0) {
-    return project.branches
-  }
-  return project.currentBranch ? [project.currentBranch] : []
+const EMPTY_CUSTOM_COMMANDS: Record<string, string> = {}
+
+interface ProjectRowMeta {
+  branches: string[]
+  targetBranch: string
+  customCommands: Record<string, string>
+  hasCustomCommand: boolean
+  effectiveBuildCommand: string
 }
+
+const projectRowMeta = computed<Record<string, ProjectRowMeta>>(() => {
+  const map: Record<string, ProjectRowMeta> = {}
+  const branchCmdsRoot = store.config?.branchBuildCommands
+
+  for (const project of store.projects) {
+    const name = project.projectName
+    const targetBranch = store.projectBranches[name] || project.currentBranch || ''
+    const branches =
+      project.branches && project.branches.length > 0
+        ? project.branches
+        : project.currentBranch
+          ? [project.currentBranch]
+          : []
+    const customCommands = branchCmdsRoot?.[name] || EMPTY_CUSTOM_COMMANDS
+
+    let hasCustomCommand = false
+    if (targetBranch && customCommands !== EMPTY_CUSTOM_COMMANDS) {
+      if (customCommands[targetBranch]) {
+        hasCustomCommand = true
+      } else {
+        for (const pat of Object.keys(customCommands)) {
+          if (pat.endsWith('*') && targetBranch.startsWith(pat.slice(0, -1))) {
+            hasCustomCommand = true
+            break
+          }
+        }
+      }
+    }
+
+    map[name] = {
+      branches,
+      targetBranch,
+      customCommands,
+      hasCustomCommand,
+      effectiveBuildCommand: hasCustomCommand
+        ? store.getEffectiveBuildCommand(name, targetBranch)
+        : '',
+    }
+  }
+  return map
+})
 
 function onBranchSelected(projectName: string, branch: string) {
   if (!projectName || !branch) return
   store.projectBranches[projectName] = branch
-
-  // Persist selected branch to localStorage for subsequent sessions
-  try {
-    const raw = localStorage.getItem('zbuild_selected_branches')
-    const map = raw ? JSON.parse(raw) : {}
-    map[projectName] = branch
-    localStorage.setItem('zbuild_selected_branches', JSON.stringify(map))
-  } catch {
-    // ignore
-  }
+  persistSelectedBranch(projectName, branch)
 }
 
 function statusLabel(status: StepStatusType): string {
@@ -263,33 +307,20 @@ function getStatusDotClass(status: StepStatusType): string {
   return 'bg-slate-400'
 }
 
-function hasBranchCustomCommand(projectName: string, branch: string): boolean {
-  if (!branch) return false
-  const branchCmds = store.config?.branchBuildCommands?.[projectName]
-  if (!branchCmds) return false
-  if (branchCmds[branch]) return true
-  for (const pat of Object.keys(branchCmds)) {
-    if (pat.endsWith('*') && branch.startsWith(pat.slice(0, -1))) {
-      return true
-    }
-  }
-  return false
-}
-
 async function onRefreshAll() {
-  for (const project of store.projects) {
-    try {
-      await refreshBranches(project.projectName)
-    } catch (err) {
-      console.error('Failed to refresh ' + project.projectName + ':', err)
-    }
+  if (refreshingAll.value) return
+  refreshingAll.value = true
+  try {
+    await refreshAllBranches(4)
+  } finally {
+    refreshingAll.value = false
   }
 }
 
 async function onRefreshOne(projectName: string) {
   refreshingProject.value = projectName
   try {
-    await refreshBranches(projectName)
+    await refreshBranches(projectName, { silent: false, force: true })
   } catch (err) {
     console.error('Failed to refresh ' + projectName + ':', err)
   } finally {

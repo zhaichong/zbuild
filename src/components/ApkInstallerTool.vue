@@ -539,6 +539,9 @@ interface SvnApkItem {
 interface SvnDirItem {
   name: string
   path: string
+  author?: string
+  revision?: string | number
+  date?: string
 }
 
 interface AdbDeviceItem {

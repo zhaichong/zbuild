@@ -179,11 +179,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, toRaw } from 'vue'
+import { computed, defineAsyncComponent, ref, toRaw } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { ipc } from '@/services/ipc'
 import type { UploadMode } from '@/types'
-import TemplateSelector from '@/components/TemplateSelector.vue'
+
+const TemplateSelector = defineAsyncComponent(() => import('@/components/TemplateSelector.vue'))
 
 withDefaults(defineProps<{
   activeApp?: string

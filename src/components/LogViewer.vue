@@ -360,6 +360,7 @@
 import { computed, watch, ref, onMounted, onBeforeUnmount } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { useLog } from '@/composables/useLog'
+import { copyText } from '@/utils/clipboard'
 import type { LogEntry } from '@/types'
 
 const store = useAppStore()
@@ -367,10 +368,12 @@ const { filteredLogs, levelFilter, projectFilter, searchKeyword, counts } = useL
 const logContainer = ref<HTMLElement>()
 const autoScroll = ref(true)
 const copied = ref(false)
+let copyResetTimer: ReturnType<typeof setTimeout> | null = null
 
-// Lightweight virtualization state
+// Variable-height-aware virtualization state
 const VIRTUALIZE_THRESHOLD = 200
-const EST_ROW_HEIGHT = 22
+const BASE_ROW_HEIGHT = 22
+const BANNER_ROW_HEIGHT = 36
 const OVERSCAN = 30
 const scrollTop = ref(0)
 const viewportHeight = ref(600)
@@ -379,20 +382,86 @@ let resizeObserver: ResizeObserver | null = null
 
 const htmlCache = new WeakMap<LogEntry, string>()
 const timeCache = new WeakMap<LogEntry, string>()
+const heightCache = new WeakMap<LogEntry, number>()
+
+function estimateRowHeight(entry: LogEntry): number {
+  const cached = heightCache.get(entry)
+  if (cached !== undefined) return cached
+  let h = BASE_ROW_HEIGHT
+  const msg = entry.message
+  if (isBannerLog(msg)) {
+    h = BANNER_ROW_HEIGHT
+  } else {
+    let lines = 1
+    for (let i = 0; i < msg.length; i++) {
+      if (msg.charCodeAt(i) === 10) lines++
+    }
+    // Also account for very long single lines wrapping in narrow log panel
+    const wrapEstimate = msg.length > 110 ? Math.ceil(msg.length / 110) : 1
+    h = Math.max(lines, wrapEstimate) * BASE_ROW_HEIGHT
+  }
+  heightCache.set(entry, h)
+  return h
+}
+
+// Prefix-sum layout offsets (only computed when virtualizing > 200 rows)
+const rowOffsets = computed(() => {
+  const list = filteredLogs.value
+  const total = list.length
+  if (total <= VIRTUALIZE_THRESHOLD) return null
+  const offsets = new Float64Array(total + 1)
+  let acc = 0
+  for (let i = 0; i < total; i++) {
+    offsets[i] = acc
+    acc += estimateRowHeight(list[i])
+  }
+  offsets[total] = acc
+  return offsets
+})
+
+function findRowIndexByOffset(offsets: Float64Array, targetY: number): number {
+  let lo = 0
+  let hi = offsets.length - 2
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1] <= targetY) {
+      lo = mid + 1
+    } else if (offsets[mid] > targetY) {
+      hi = mid - 1
+    } else {
+      return mid
+    }
+  }
+  return Math.max(0, Math.min(lo, offsets.length - 2))
+}
 
 const windowRange = computed(() => {
   const total = filteredLogs.value.length
-  if (total <= VIRTUALIZE_THRESHOLD) {
-    return { start: 0, end: total }
+  const offsets = rowOffsets.value
+  if (total <= VIRTUALIZE_THRESHOLD || !offsets) {
+    return { start: 0, end: total, topPx: 0, bottomPx: 0 }
   }
-  const visibleCount = Math.ceil(viewportHeight.value / EST_ROW_HEIGHT) + OVERSCAN * 2
+  const totalHeight = offsets[total]
+  let start: number
+  let end: number
+
   if (autoScroll.value) {
-    const start = Math.max(0, total - visibleCount)
-    return { start, end: total }
+    const targetTop = Math.max(0, totalHeight - viewportHeight.value)
+    start = Math.max(0, findRowIndexByOffset(offsets, targetTop) - OVERSCAN)
+    end = total
+  } else {
+    const firstVisible = findRowIndexByOffset(offsets, Math.max(0, scrollTop.value))
+    const lastVisible = findRowIndexByOffset(offsets, Math.max(0, scrollTop.value + viewportHeight.value))
+    start = Math.max(0, firstVisible - OVERSCAN)
+    end = Math.min(total, lastVisible + OVERSCAN + 1)
   }
-  const start = Math.max(0, Math.floor(scrollTop.value / EST_ROW_HEIGHT) - OVERSCAN)
-  const end = Math.min(total, start + visibleCount)
-  return { start, end }
+
+  return {
+    start,
+    end,
+    topPx: offsets[start],
+    bottomPx: Math.max(0, totalHeight - offsets[end]),
+  }
 })
 
 const visibleItems = computed(() => {
@@ -405,20 +474,11 @@ const visibleItems = computed(() => {
   return out
 })
 
-const topSpacerPx = computed(() => windowRange.value.start * EST_ROW_HEIGHT)
-const bottomSpacerPx = computed(() => {
-  const remaining = filteredLogs.value.length - windowRange.value.end
-  return remaining > 0 ? remaining * EST_ROW_HEIGHT : 0
-})
+const topSpacerPx = computed(() => windowRange.value.topPx)
+const bottomSpacerPx = computed(() => windowRange.value.bottomPx)
 
-// Extract unique project names from logs
-const logProjects = computed(() => {
-  const names = new Set<string>()
-  for (const log of store.logs) {
-    if (log.project) names.add(log.project)
-  }
-  return Array.from(names).sort()
-})
+// Consume incrementally maintained unique project list from store
+const logProjects = computed(() => store.logProjects)
 
 function formatTimeRaw(ts: string): string {
   try {
@@ -489,14 +549,15 @@ async function copyAllLogs() {
     .map((l) => `[${formatTime(l)}] ${l.project ? `[${l.project}] ` : ''}${l.level.toUpperCase()}: ${l.message}`)
     .join('\n')
 
-  try {
-    await navigator.clipboard.writeText(text)
+  const ok = await copyText(text)
+  if (ok) {
     copied.value = true
     store.showToast('已复制全部日志到剪贴板', 'success')
-    setTimeout(() => {
+    if (copyResetTimer) clearTimeout(copyResetTimer)
+    copyResetTimer = setTimeout(() => {
       copied.value = false
     }, 2000)
-  } catch {
+  } else {
     store.showToast('复制失败，请手动选择复制', 'warning')
   }
 }
@@ -552,6 +613,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (scrollRaf !== null) cancelAnimationFrame(scrollRaf)
+  if (copyResetTimer !== null) clearTimeout(copyResetTimer)
   if (resizeObserver) resizeObserver.disconnect()
 })
 </script>

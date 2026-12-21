@@ -578,8 +578,9 @@
       </div>
     </teleport>
 
-    <!-- SVN Account Setup Modal -->
+    <!-- SVN Account Setup Modal (lazy-loaded on demand) -->
     <SvnAccountModal
+      v-if="svnModalMounted"
       ref="svnModalRef"
       @success="onSvnModalSuccess"
     />
@@ -587,17 +588,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, defineAsyncComponent, nextTick, watch } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { ipc } from '@/services/ipc'
-import SvnAccountModal from '@/components/SvnAccountModal.vue'
+import { webApi } from '@/services/webApi'
+import type SvnAccountModalType from '@/components/SvnAccountModal.vue'
+
+const SvnAccountModal = defineAsyncComponent(() => import('@/components/SvnAccountModal.vue'))
 
 export interface PortalApp {
   id: string
   name: string
   description: string
   icon: string
-  iconType?: 'build' | 'data' | 'custom'
+  iconType?: 'build' | 'data' | 'deploy' | 'custom'
   category: string
   tags?: string[]
   status: 'active' | 'extension'
@@ -618,16 +622,8 @@ const isEditing = ref(false)
 const editingAppId = ref<string | null>(null)
 
 function downloadZtoolsInstaller() {
-  if (typeof window !== 'undefined') {
-    const a = document.createElement('a')
-    // 使用已在服务端稳定就绪的流式下载接口，保证即刻下载完整 97.3 MB 安装包
-    a.href = '/api/order-dir/download-file?path=' + encodeURIComponent('D:\\build\\ztools\\ztools.Setup.1.0.3.exe')
-    a.download = 'ztools.Setup.1.0.3.exe'
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    store.showToast('已开始下载 ztools.Setup.1.0.3.exe (约 97.3 MB)', 'success')
-  }
+  webApi.downloadZtools()
+  store.showToast('已开始下载 ztools.Setup.1.0.3.exe', 'success')
 }
 
 const selectedCategory = ref<string>('all')
@@ -707,13 +703,52 @@ const defaultApps: PortalApp[] = [
   },
 ]
 
-// Load custom apps from localStorage
-const storedCustom = localStorage.getItem('zbuild_custom_apps')
-const initialCustomApps = storedCustom ? JSON.parse(storedCustom) : []
+// Safely load and validate custom apps from localStorage
+function loadCustomApps(): PortalApp[] {
+  try {
+    const storedCustom = localStorage.getItem('zbuild_custom_apps')
+    if (!storedCustom) return []
+    const parsed = JSON.parse(storedCustom)
+    if (!Array.isArray(parsed)) return []
+    const validLaunchTypes = new Set(['url', 'file', 'cmd'])
+    return parsed
+      .filter((item): item is Record<string, unknown> => {
+        return (
+          Boolean(item) &&
+          typeof item === 'object' &&
+          !Array.isArray(item) &&
+          typeof (item as Record<string, unknown>).id === 'string' &&
+          String((item as Record<string, unknown>).id).startsWith('custom-') &&
+          typeof (item as Record<string, unknown>).name === 'string' &&
+          String((item as Record<string, unknown>).name).trim().length > 0
+        )
+      })
+      .map((item): PortalApp => ({
+        id: String(item.id),
+        name: String(item.name),
+        description: typeof item.description === 'string' ? item.description : '自定义扩展工具入口',
+        icon: typeof item.icon === 'string' ? item.icon : '🛠️',
+        iconType: 'custom',
+        category: typeof item.category === 'string' ? item.category : '扩展应用',
+        tags: Array.isArray(item.tags) ? item.tags.filter((t): t is string => typeof t === 'string') : ['自定义扩展'],
+        status: 'extension',
+        statusLabel: typeof item.statusLabel === 'string' ? item.statusLabel : '扩展',
+        iconBg: typeof item.iconBg === 'string' ? item.iconBg : undefined,
+        launchType: validLaunchTypes.has(String(item.launchType))
+          ? (item.launchType as 'url' | 'file' | 'cmd')
+          : 'url',
+        pathOrUrl: typeof item.pathOrUrl === 'string' ? item.pathOrUrl : '',
+        cmdWorkDir: typeof item.cmdWorkDir === 'string' ? item.cmdWorkDir : undefined,
+      }))
+  } catch (err) {
+    console.warn('Corrupted zbuild_custom_apps in localStorage, resetting:', err)
+    return []
+  }
+}
 
 const apps = ref<PortalApp[]>([
   ...defaultApps,
-  ...initialCustomApps,
+  ...loadCustomApps(),
 ])
 
 const filteredApps = computed(() => {
@@ -806,7 +841,28 @@ function clearFilters() {
   searchQuery.value = ''
 }
 
-const svnModalRef = ref<InstanceType<typeof SvnAccountModal> | null>(null)
+const svnModalMounted = ref(false)
+const pendingSvnModalOpts = ref<{ targetAppId: string; targetAppName: string } | null>(null)
+const svnModalRef = ref<InstanceType<typeof SvnAccountModalType> | null>(null)
+
+watch(svnModalRef, (inst) => {
+  if (inst && pendingSvnModalOpts.value) {
+    const opts = pendingSvnModalOpts.value
+    pendingSvnModalOpts.value = null
+    inst.show(opts)
+  }
+})
+
+async function openSvnModal(opts: { targetAppId: string; targetAppName: string }) {
+  svnModalMounted.value = true
+  await nextTick()
+  if (svnModalRef.value) {
+    pendingSvnModalOpts.value = null
+    svnModalRef.value.show(opts)
+  } else {
+    pendingSvnModalOpts.value = opts
+  }
+}
 
 function hasSvnAccount(): boolean {
   const form = store.config?.form
@@ -834,7 +890,7 @@ async function onLaunchApp(app: PortalApp) {
   const svnRequiredApps = ['zbuild', 'order-deploy', 'order-build-upload', 'apk-installer', 'mock-query']
   if (svnRequiredApps.includes(app.id)) {
     if (!hasSvnAccount()) {
-      svnModalRef.value?.show({
+      await openSvnModal({
         targetAppId: app.id,
         targetAppName: app.name,
       })

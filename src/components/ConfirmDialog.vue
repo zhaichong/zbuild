@@ -172,17 +172,26 @@ interface SelectedProject {
   branch: string
   svn_leaf?: string
   server_upload_path?: string
+  build_command?: string
   enabled: boolean
+}
+
+export interface ConfirmRunPayload {
+  config: Record<string, unknown>
+  projects: SelectedProject[]
+  mode: UploadMode
+  stash?: boolean
+  hospitalName?: string
+  orderNo?: string
+  orderNotes?: string
+  createOrderDir?: boolean
+  uploadToPdm?: boolean
 }
 
 const store = useAppStore()
 const visible = ref(false)
 
-const payload = ref<{
-  config: Record<string, unknown>
-  projects: SelectedProject[]
-  mode: UploadMode
-} | null>(null)
+const payload = ref<ConfirmRunPayload | null>(null)
 
 const mode = computed<UploadMode>(() => payload.value?.mode || store.mode)
 
@@ -212,12 +221,12 @@ const serverAddress = computed(() => {
   return form?.serverAddress || ''
 })
 
-function show(data: { config: Record<string, unknown>; projects: SelectedProject[]; mode: UploadMode }) {
+function show(data: ConfirmRunPayload) {
   payload.value = data
   visible.value = true
 }
 
-const emit = defineEmits<{ confirm: [payload: typeof payload.value] }>()
+const emit = defineEmits<{ confirm: [payload: ConfirmRunPayload | null] }>()
 
 function onConfirm() {
   visible.value = false

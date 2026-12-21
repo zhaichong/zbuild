@@ -17,6 +17,15 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, 'index.html'),
       },
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('vue') || id.includes('pinia') || id.includes('@vue')) {
+              return 'vendor-vue'
+            }
+          }
+        },
+      },
     },
   },
   server: {

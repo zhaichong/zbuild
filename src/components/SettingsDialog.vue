@@ -1272,7 +1272,7 @@
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center sm:text-left">
                   <div class="p-2 rounded-lg bg-slate-50 border border-slate-100">
                     <div class="text-[10px] text-slate-400">核心架构</div>
-                    <div class="text-xs font-semibold text-slate-700 mt-0.5">Electron + Vue 3</div>
+                    <div class="text-xs font-semibold text-slate-700 mt-0.5">Python + Vue 3 (Web)</div>
                   </div>
                   <div class="p-2 rounded-lg bg-slate-50 border border-slate-100">
                     <div class="text-[10px] text-slate-400">构建工具</div>
@@ -1393,10 +1393,28 @@ function ensurePdmConfig() {
   }
 }
 
+let initialProjectRelatedSnapshot = ''
+
+function getProjectRelatedSnapshot(): string {
+  const cfg = store.config
+  if (!cfg) return ''
+  return JSON.stringify({
+    rootPath: cfg.rootPath || '',
+    tools: cfg.tools || {},
+    buildCommand: cfg.buildCommand || '',
+    buildCommands: cfg.buildCommands || {},
+    branchBuildCommands: cfg.branchBuildCommands || {},
+    serverUploadPaths: cfg.serverUploadPaths || {},
+    projectSvnRoots: cfg.projectSvnRoots || {},
+  })
+}
+
 watch(visible, (open) => {
   if (open) {
     ensurePdmConfig()
+    initConfigDefaults()
     pdmTestResult.value = null
+    initialProjectRelatedSnapshot = getProjectRelatedSnapshot()
   }
 })
 
@@ -1552,11 +1570,7 @@ function initConfigDefaults() {
   }
 }
 
-watch(visible, (val) => {
-  if (val) {
-    initConfigDefaults()
-  }
-})
+  // initialized in watch(visible) above
 
 const allConfiguredProjectNames = computed(() => {
   if (!store.config?.serverUploadPaths) return []
@@ -1838,8 +1852,15 @@ async function onSave() {
         store.projectBuildCommands[name] = cmd
       }
     }
+    const currentSnapshot = getProjectRelatedSnapshot()
+    const shouldRefreshProjects =
+      currentSnapshot !== initialProjectRelatedSnapshot ||
+      (store.projects.length === 0 && Boolean(store.config.rootPath))
+
     await saveConfig(store.config)
-    await refreshProjects()
+    if (shouldRefreshProjects) {
+      await refreshProjects()
+    }
     visible.value = false
     store.showToast('设置保存成功', 'success')
   } catch (e: unknown) {

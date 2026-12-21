@@ -192,19 +192,24 @@
           v-show="activeSideTab === 'tasks'"
           class="flex-1 min-h-0 flex flex-col overflow-hidden"
         >
-          <TaskQueuePanel />
+          <TaskQueuePanel :active="activeSideTab === 'tasks'" />
         </div>
       </div>
     </div>
 
-    <SettingsDialog ref="settingsRef" />
+    <SettingsDialog
+      v-if="settingsMounted"
+      ref="settingsRef"
+    />
     <StashDialog
+      v-if="currentApp === 'zbuild'"
       ref="stashRef"
       @cancel="onStashCancel"
       @skip="onStashSkip"
       @stash="onStashContinue"
     />
     <ConfirmDialog
+      v-if="currentApp === 'zbuild'"
       ref="confirmRef"
       @confirm="onConfirmExecute"
     />
@@ -275,29 +280,34 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, toRaw, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, toRaw, watch } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { ipc } from '@/services/ipc'
 import HeaderBar from '@/components/HeaderBar.vue'
 import AppPortal from '@/components/AppPortal.vue'
-import MockQueryTool from '@/components/MockQueryTool.vue'
-import OrderDeployTool from '@/components/OrderDeployTool.vue'
-import OrderBuildUploadTool from '@/components/OrderBuildUploadTool.vue'
-import ApkInstallerTool from '@/components/ApkInstallerTool.vue'
-import CommandForm from '@/components/CommandForm.vue'
-import ProjectTable from '@/components/ProjectTable.vue'
-import PipelineView from '@/components/PipelineView.vue'
-import LogViewer from '@/components/LogViewer.vue'
-import TaskQueuePanel from '@/components/TaskQueuePanel.vue'
-import ActionBar from '@/components/ActionBar.vue'
-import SettingsDialog from '@/components/SettingsDialog.vue'
-import StashDialog from '@/components/StashDialog.vue'
-import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import type SettingsDialogType from '@/components/SettingsDialog.vue'
+import type StashDialogType from '@/components/StashDialog.vue'
+import type ConfirmDialogType from '@/components/ConfirmDialog.vue'
+import type OrderDeployToolType from '@/components/OrderDeployTool.vue'
 import { refreshProjects } from '@/composables/useProjects'
 import { setupRunListeners, startRun, stopRun } from '@/composables/usePipeline'
 import { checkLocalChanges } from '@/composables/useProjects'
 import { saveConfig } from '@/composables/useConfig'
 import type { UploadMode, LocalChangeSummary, AppConfig } from '@/types'
+
+const MockQueryTool = defineAsyncComponent(() => import('@/components/MockQueryTool.vue'))
+const OrderDeployTool = defineAsyncComponent(() => import('@/components/OrderDeployTool.vue'))
+const OrderBuildUploadTool = defineAsyncComponent(() => import('@/components/OrderBuildUploadTool.vue'))
+const ApkInstallerTool = defineAsyncComponent(() => import('@/components/ApkInstallerTool.vue'))
+const CommandForm = defineAsyncComponent(() => import('@/components/CommandForm.vue'))
+const ProjectTable = defineAsyncComponent(() => import('@/components/ProjectTable.vue'))
+const PipelineView = defineAsyncComponent(() => import('@/components/PipelineView.vue'))
+const LogViewer = defineAsyncComponent(() => import('@/components/LogViewer.vue'))
+const TaskQueuePanel = defineAsyncComponent(() => import('@/components/TaskQueuePanel.vue'))
+const ActionBar = defineAsyncComponent(() => import('@/components/ActionBar.vue'))
+const SettingsDialog = defineAsyncComponent(() => import('@/components/SettingsDialog.vue'))
+const StashDialog = defineAsyncComponent(() => import('@/components/StashDialog.vue'))
+const ConfirmDialog = defineAsyncComponent(() => import('@/components/ConfirmDialog.vue'))
 
 const currentApp = ref<'zbuild' | 'portal' | 'mock-query' | 'order-deploy' | 'order-build-upload' | 'apk-installer'>('portal')
 
@@ -332,21 +342,38 @@ interface RunPayload {
   projects: RunPayloadProject[]
   mode: UploadMode
   stash?: boolean
+  hospitalName?: string
+  orderNo?: string
+  orderNotes?: string
+  createOrderDir?: boolean
+  uploadToPdm?: boolean
 }
 
 const store = useAppStore()
 const activeSideTab = ref<'pipeline' | 'logs' | 'tasks'>('tasks')
-const settingsRef = ref<InstanceType<typeof SettingsDialog> | null>(null)
-const confirmRef = ref<InstanceType<typeof ConfirmDialog> | null>(null)
-const stashRef = ref<InstanceType<typeof StashDialog> | null>(null)
+const settingsMounted = ref(false)
+const pendingOpenSettings = ref(false)
+const settingsRef = ref<InstanceType<typeof SettingsDialogType> | null>(null)
+const confirmRef = ref<InstanceType<typeof ConfirmDialogType> | null>(null)
+const stashRef = ref<InstanceType<typeof StashDialogType> | null>(null)
 const pendingPayload = ref<RunPayload | null>(null)
 const pendingDirtyNames = ref<Set<string>>(new Set())
 
 // Resizable Side Panel
 const sideWidth = ref(600)
 const isResizing = ref(false)
+let activeResizeCleanup: (() => void) | null = null
+
+function cleanupResizeListeners() {
+  if (activeResizeCleanup) {
+    activeResizeCleanup()
+    activeResizeCleanup = null
+  }
+  isResizing.value = false
+}
 
 function onStartResize(e: MouseEvent) {
+  cleanupResizeListeners()
   isResizing.value = true
   const startX = e.clientX
   const startWidth = sideWidth.value
@@ -358,14 +385,20 @@ function onStartResize(e: MouseEvent) {
   }
 
   const onMouseUp = () => {
-    isResizing.value = false
-    window.removeEventListener('mousemove', onMouseMove)
-    window.removeEventListener('mouseup', onMouseUp)
+    cleanupResizeListeners()
   }
 
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
+  activeResizeCleanup = () => {
+    window.removeEventListener('mousemove', onMouseMove)
+    window.removeEventListener('mouseup', onMouseUp)
+  }
 }
+
+onUnmounted(() => {
+  cleanupResizeListeners()
+})
 
 function toggleSideWidth() {
   if (sideWidth.value > 650) {
@@ -412,21 +445,33 @@ const pipelineBadgeClass = computed(() => {
   return 'bg-slate-200 text-slate-600'
 })
 
-const hasErrorLogs = computed(() => {
-  return store.logs.some((l) => l.level === 'error')
+const hasErrorLogs = computed(() => store.hasErrorLogs)
+
+const orderDeployRef = ref<InstanceType<typeof OrderDeployToolType> | null>(null)
+
+watch(settingsRef, (inst) => {
+  if (inst && pendingOpenSettings.value) {
+    pendingOpenSettings.value = false
+    inst.visible = true
+  }
 })
 
-const orderDeployRef = ref<InstanceType<typeof OrderDeployTool> | null>(null)
-
-function onOpenSettings() {
+async function onOpenSettings() {
   if (currentApp.value === 'order-deploy') {
     if (orderDeployRef.value) {
       orderDeployRef.value.openSettings()
     }
+    return
+  }
+
+  ensureWorkspaceInitialized().catch(() => {})
+  settingsMounted.value = true
+  await nextTick()
+  if (settingsRef.value) {
+    pendingOpenSettings.value = false
+    settingsRef.value.visible = true
   } else {
-    if (settingsRef.value) {
-      settingsRef.value.visible = true
-    }
+    pendingOpenSettings.value = true
   }
 }
 
@@ -587,16 +632,19 @@ function onRetry() {
 }
 
 async function onConfirmExecute(confirmedPayload: RunPayload | null) {
-  if (confirmedPayload) {
-    // Save config before running to ensure latest settings are persisted
-    try {
-      if (store.config) {
+  if (!confirmedPayload) return
+  try {
+    if (store.config) {
+      try {
         await saveConfig(store.config)
+      } catch (e) {
+        console.warn('Failed to save config before run:', e)
       }
-    } catch (e) {
-      console.warn('Failed to save config before run:', e)
     }
     await startRun(confirmedPayload as unknown as Record<string, unknown>)
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e)
+    store.showToast(`启动执行失败: ${msg}`, 'error')
   }
 }
 
@@ -695,8 +743,72 @@ const defaultConfig: AppConfig = {
   },
 }
 
-onMounted(async () => {
+let workspaceInitPromise: Promise<void> | null = null
+let workspaceInitialized = false
 
+async function runToolDetection(cfg: AppConfig): Promise<void> {
+  try {
+    const detection = await ipc.detectTools(JSON.parse(JSON.stringify(toRaw(cfg))))
+    if (detection && detection.tools) {
+      const d = detection.tools as unknown as Record<string, { path?: string; version?: string } | string>
+      const getPath = (key: string) => {
+        const v = d[key]
+        return typeof v === 'string' ? v : (v && typeof v === 'object' && 'path' in v ? v.path || '' : '')
+      }
+      const git = getPath('git')
+      const bash = getPath('bash')
+      const svn = getPath('svn')
+      const node = getPath('node')
+      const npm = getPath('npm')
+      if (git) cfg.tools.git = git
+      if (bash) cfg.tools.bash = bash
+      if (svn) cfg.tools.svn = svn
+      if (node && !cfg.tools.node) cfg.tools.node = node
+      if (npm && !cfg.tools.npm) cfg.tools.npm = npm
+    }
+  } catch (e) {
+    console.warn('Auto-detect tools failed:', e)
+  }
+}
+
+async function ensureWorkspaceInitialized(): Promise<void> {
+  if (workspaceInitialized) return
+  if (workspaceInitPromise) return workspaceInitPromise
+  const cfg = store.config
+  if (!cfg) return
+
+  workspaceInitPromise = (async () => {
+    const hasConfiguredGit = Boolean(cfg.tools?.git)
+    if (hasConfiguredGit) {
+      // Tools already present from config: detect tools and discover projects in parallel
+      await Promise.allSettled([
+        runToolDetection(cfg),
+        refreshProjects().catch((e) => console.warn('Failed to refresh projects:', e)),
+      ])
+    } else {
+      await runToolDetection(cfg)
+      try {
+        await refreshProjects()
+      } catch (e) {
+        console.warn('Failed to refresh projects:', e)
+      }
+    }
+    workspaceInitialized = true
+  })().finally(() => {
+    workspaceInitPromise = null
+  })
+
+  return workspaceInitPromise
+}
+
+// Defer detectTools + refreshProjects until entering build workspaces (break portal startup waterfall)
+watch(currentApp, (app) => {
+  if ((app === 'zbuild' || app === 'order-build-upload') && store.config) {
+    ensureWorkspaceInitialized().catch(() => {})
+  }
+})
+
+onMounted(async () => {
   try {
     try {
       store.config = await ipc.getConfig()
@@ -724,36 +836,12 @@ onMounted(async () => {
       cfg.tools = { git: '', bash: '', svn: '', node: '', npm: '' }
     }
 
-    // Auto-detect tools - always run detection to ensure paths are set
-    try {
-      const detection = await ipc.detectTools(JSON.parse(JSON.stringify(toRaw(cfg))))
-      if (detection && detection.tools) {
-        const d = detection.tools as unknown as Record<string, { path?: string; version?: string } | string>
-        const getPath = (key: string) => {
-          const v = d[key]
-          return typeof v === 'string' ? v : (v && typeof v === 'object' && 'path' in v ? v.path || '' : '')
-        }
-        const git = getPath('git')
-        const bash = getPath('bash')
-        const svn = getPath('svn')
-        const node = getPath('node')
-        const npm = getPath('npm')
-        if (git) cfg.tools.git = git
-        if (bash) cfg.tools.bash = bash
-        if (svn) cfg.tools.svn = svn
-        if (node && !cfg.tools.node) cfg.tools.node = node
-        if (npm && !cfg.tools.npm) cfg.tools.npm = npm
-      }
-    } catch (e) {
-      console.warn('Auto-detect tools failed:', e)
-    }
-
-    try {
-      await refreshProjects()
-    } catch (e) {
-      console.warn('Failed to refresh projects on startup:', e)
-    }
     setupRunListeners()
+
+    // Only initialize tools & projects immediately if user is already in a build view
+    if (currentApp.value === 'zbuild' || currentApp.value === 'order-build-upload') {
+      ensureWorkspaceInitialized().catch(() => {})
+    }
   } catch (error) {
     console.error('Failed to initialize:', error)
   }

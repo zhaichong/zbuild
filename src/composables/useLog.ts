@@ -2,6 +2,17 @@ import { computed, ref } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import type { LogEntry } from '@/types'
 
+const searchIndexCache = new WeakMap<LogEntry, string>()
+
+function getLowerSearchText(log: LogEntry): string {
+  let cached = searchIndexCache.get(log)
+  if (cached === undefined) {
+    cached = `${log.message}\0${log.project || ''}`.toLowerCase()
+    searchIndexCache.set(log, cached)
+  }
+  return cached
+}
+
 export function useLog() {
   const store = useAppStore()
   const projectFilter = ref<string>('')
@@ -9,38 +20,48 @@ export function useLog() {
   const searchKeyword = ref<string>('')
 
   const counts = computed(() => {
+    const proj = projectFilter.value
+    if (!proj) {
+      return store.logCounts
+    }
+    let all = 0
     let info = 0
     let success = 0
     let warning = 0
     let error = 0
-    for (const log of store.logs) {
-      if (projectFilter.value && log.project !== projectFilter.value) continue
+    const list = store.logs
+    for (let i = 0; i < list.length; i++) {
+      const log = list[i]
+      if (log.project !== proj) continue
+      all++
       if (log.level === 'error') error++
       else if (log.level === 'warning') warning++
       else if (log.level === 'success') success++
       else info++
     }
-    return { all: store.logs.length, info, success, warning, error }
+    return { all, info, success, warning, error }
   })
 
   const filteredLogs = computed(() => {
+    const proj = projectFilter.value
+    const lvl = levelFilter.value
     const q = searchKeyword.value.trim().toLowerCase()
-    return store.logs.filter((log: LogEntry) => {
-      if (projectFilter.value && log.project !== projectFilter.value) {
-        return false
-      }
-      if (levelFilter.value && log.level !== levelFilter.value) {
-        return false
-      }
-      if (q) {
-        const msg = log.message.toLowerCase()
-        const prj = (log.project || '').toLowerCase()
-        if (!msg.includes(q) && !prj.includes(q)) {
-          return false
-        }
-      }
-      return true
-    })
+
+    // Fast path: no active filters — avoid cloning up to 10,000 entries every frame
+    if (!proj && !lvl && !q) {
+      return store.logs
+    }
+
+    const list = store.logs
+    const result: LogEntry[] = []
+    for (let i = 0; i < list.length; i++) {
+      const log = list[i]
+      if (proj && log.project !== proj) continue
+      if (lvl && log.level !== lvl) continue
+      if (q && !getLowerSearchText(log).includes(q)) continue
+      result.push(log)
+    }
+    return result
   })
 
   return {
@@ -51,4 +72,3 @@ export function useLog() {
     counts,
   }
 }
-

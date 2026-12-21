@@ -21,28 +21,22 @@ if not exist ".git" (
     exit /b 1
 )
 set "INFO=%TEMP%\zbuild-sync-%RANDOM%-%RANDOM%.txt"
-git symbolic-ref --short HEAD > "%INFO%"
-if errorlevel 1 goto branchError
+git symbolic-ref --quiet --short HEAD > "%INFO%"
+if errorlevel 1 goto detached
 set /p "BRANCH="<"%INFO%"
 setlocal EnableDelayedExpansion
+git rev-parse --verify --abbrev-ref --symbolic-full-name "@{u}" >nul
+if errorlevel 1 goto noUpstream
 set "REMOTE="
 set "REF="
 git config --get "branch.!BRANCH!.merge" > "!INFO!"
-if errorlevel 2 goto branchError
-if errorlevel 1 goto fallback
+if errorlevel 1 goto noUpstream
 set /p "REF="<"!INFO!"
 git config --get "branch.!BRANCH!.remote" > "!INFO!"
 if errorlevel 1 goto branchError
 set /p "REMOTE="<"!INFO!"
-if not defined REMOTE goto branchError
-if not defined REF goto branchError
-goto fetch
-
-:fallback
-set "REMOTE=origin"
-set "REF=refs/heads/web2.0"
-
-:fetch
+if not defined REMOTE goto noUpstream
+if not defined REF goto noUpstream
 del /q "!INFO!"
 echo Fetching !REMOTE! !REF! for !BRANCH!...
 git fetch -- "!REMOTE!" "!REF!"
@@ -87,6 +81,18 @@ exit /b 0
 :cancelled
 echo Sync cancelled.
 exit /b 2
+
+:detached
+if exist "%INFO%" del /q "%INFO%"
+echo [ERROR] Detached HEAD or unavailable branch. Switch to a branch with an upstream first.
+goto failed
+
+:noUpstream
+if exist "!INFO!" del /q "!INFO!"
+echo [ERROR] No usable upstream for branch !BRANCH!. No reset or clean was run.
+echo Configure the intended upstream, for example:
+echo   git branch --set-upstream-to="origin/!BRANCH!" "!BRANCH!"
+goto failed
 
 :branchError
 if exist "%INFO%" del /q "%INFO%"

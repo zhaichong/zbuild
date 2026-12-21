@@ -43,12 +43,13 @@ function Get-Download($Uri, $File) {
 # Read the actual project requirements with Python 3.11+ tomllib.
 $readSpecs = "import sys,tomllib; print(*tomllib.load(open(sys.argv[1],'rb'))['project']['dependencies'],sep='\n')"
 $verify = @"
-import sys, importlib.util
+import sys
 from importlib.metadata import version
 from pip._vendor.packaging.requirements import Requirement
 for spec in map(Requirement, sys.argv[1:]):
-    if not spec.specifier.contains(version(spec.name)) or not importlib.util.find_spec(spec.name):
+    if not spec.specifier.contains(version(spec.name)):
         sys.exit('Missing or incompatible dependency: ' + str(spec))
+import aiohttp, openpyxl, paramiko, pymysql
 "@
 
 try {
@@ -84,9 +85,7 @@ try {
     & $exe -m pip install --no-warn-script-location @specs
     if ($LASTEXITCODE) { throw 'pip install failed' }
     & $exe -B -c $verify @specs
-    if ($LASTEXITCODE) { throw 'Dependency version verification failed' }
-    & $exe -B -c 'import aiohttp, openpyxl, paramiko, pymysql'
-    if ($LASTEXITCODE) { throw 'Dependency import failed' }
+    if ($LASTEXITCODE) { throw 'Dependency version or import verification failed' }
 
     if (Test-Path -LiteralPath $runtime) { [IO.Directory]::Move($runtime, $backup) }
     try { [IO.Directory]::Move($stage, $runtime) }

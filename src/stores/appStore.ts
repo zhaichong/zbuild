@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, shallowRef, triggerRef, computed } from 'vue'
 import type {
   AppConfig,
   ProjectInfo,
@@ -24,7 +24,8 @@ export const useAppStore = defineStore('app', () => {
   const projectBuildCommands = ref<Record<string, string>>({})
   const running = ref(false)
   const projectStates = ref<Record<string, ProjectRunState>>({})
-  const logs = ref<LogEntry[]>([])
+  const logs = shallowRef<LogEntry[]>([])
+  const MAX_LOGS = 10_000
   const templates = ref<TaskTemplate[]>([])
   const activeTemplateId = ref<string>('')
   const toasts = ref<ToastInfo[]>([])
@@ -55,7 +56,24 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function addLog(entry: LogEntry) {
-    logs.value.push(entry)
+    const arr = logs.value
+    arr.push(entry)
+    if (arr.length > MAX_LOGS) {
+      arr.splice(0, arr.length - MAX_LOGS)
+    }
+    triggerRef(logs)
+  }
+
+  function addLogs(entries: LogEntry[]) {
+    if (!entries.length) return
+    const arr = logs.value
+    for (let i = 0; i < entries.length; i++) {
+      arr.push(entries[i])
+    }
+    if (arr.length > MAX_LOGS) {
+      arr.splice(0, arr.length - MAX_LOGS)
+    }
+    triggerRef(logs)
   }
 
   function clearLogs() {
@@ -150,6 +168,7 @@ export const useAppStore = defineStore('app', () => {
     toasts,
     showToast,
     addLog,
+    addLogs,
     clearLogs,
     resetRunState,
     toggleProject,

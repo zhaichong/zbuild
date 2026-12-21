@@ -1,8 +1,45 @@
 import { useAppStore } from '@/stores/appStore'
 import { ipc } from '@/services/ipc'
-import type { RunEvent } from '@/types'
+import type { LogEntry, RunEvent } from '@/types'
+
+// Coalesce burst log events per animation frame (~16ms) to prevent Vue reactivity thrashing
+let _pendingLogs: LogEntry[] = []
+let _flushHandle: number | null = null
+
+function flushPendingLogs() {
+  if (_flushHandle !== null) {
+    if (typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(_flushHandle)
+    } else {
+      clearTimeout(_flushHandle)
+    }
+    _flushHandle = null
+  }
+  if (_pendingLogs.length === 0) return
+  const batch = _pendingLogs
+  _pendingLogs = []
+  useAppStore().addLogs(batch)
+}
+
+function enqueueLog(entry: LogEntry) {
+  _pendingLogs.push(entry)
+  if (_flushHandle === null) {
+    if (typeof requestAnimationFrame === 'function') {
+      _flushHandle = requestAnimationFrame(() => {
+        _flushHandle = null
+        flushPendingLogs()
+      })
+    } else {
+      _flushHandle = window.setTimeout(() => {
+        _flushHandle = null
+        flushPendingLogs()
+      }, 16)
+    }
+  }
+}
 
 export async function startRun(payload: Record<string, unknown>): Promise<boolean> {
+  flushPendingLogs()
   const store = useAppStore()
   store.resetRunState()
   store.running = true
@@ -33,7 +70,7 @@ export function handleEvent(event: RunEvent) {
 
   switch (event.type) {
     case 'log':
-      store.addLog({
+      enqueueLog({
         message: event.message,
         level: event.level,
         timestamp: new Date().toISOString(),
@@ -107,6 +144,7 @@ export function handleEvent(event: RunEvent) {
       break
 
     case 'done': {
+      flushPendingLogs()
       store.running = false
       const failureCount = event.failureCount ?? 0
       const summary = `任务完成：成功 ${event.successCount ?? 0}，失败 ${failureCount}`
@@ -120,11 +158,13 @@ export function handleEvent(event: RunEvent) {
     }
 
     case 'result':
+      flushPendingLogs()
       // Final result from pipeline emit_result -- run is complete
       store.running = false
       break
 
     case 'error':
+      flushPendingLogs()
       store.addLog({
         message: event.message,
         level: 'error',
@@ -145,6 +185,7 @@ export function setupRunListeners() {
 
   _cleanupEvent = ipc.onRunEvent(handleEvent)
   _cleanupExit = ipc.onRunExit((event) => {
+    flushPendingLogs()
     const store = useAppStore()
     store.running = false
     if (event.code !== 0) {

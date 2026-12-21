@@ -23,6 +23,7 @@ export interface TaskSummary {
   startedAt?: string
   finishedAt?: string
   error?: string
+  artifacts?: ArtifactSummary[]
 }
 
 export interface TaskDetail extends TaskSummary {

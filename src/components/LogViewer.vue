@@ -222,99 +222,111 @@
         </button>
       </div>
 
-      <!-- Log Entries -->
-      <template
-        v-for="(log, i) in filteredLogs"
-        :key="i"
-      >
-        <!-- Lifecycle Banner (=== 开始执行 === / === 执行完成 ===) -->
+      <!-- Windowed Log Entries (virtualized above 200 rows) -->
+      <template v-else>
         <div
-          v-if="isBannerLog(log.message)"
-          class="log-banner"
-          :class="{ success: log.level === 'success' }"
+          v-if="topSpacerPx > 0"
+          :style="{ height: topSpacerPx + 'px' }"
+          aria-hidden="true"
+        />
+        <template
+          v-for="item in visibleItems"
+          :key="item.index"
         >
-          <span class="log-banner-text">{{ log.message }}</span>
-        </div>
+          <!-- Lifecycle Banner (=== 开始执行 === / === 执行完成 ===) -->
+          <div
+            v-if="isBannerLog(item.log.message)"
+            class="log-banner"
+            :class="{ success: item.log.level === 'success' }"
+          >
+            <span class="log-banner-text">{{ item.log.message }}</span>
+          </div>
 
-        <!-- Normal Log Row -->
+          <!-- Normal Log Row -->
+          <div
+            v-else
+            class="log-line"
+            :class="item.log.level"
+          >
+            <!-- Timestamp -->
+            <span class="log-time">{{ formatTime(item.log) }}</span>
+
+            <!-- Project Tag -->
+            <span
+              v-if="item.log.project"
+              class="log-project"
+            >
+              {{ item.log.project }}
+            </span>
+
+            <!-- Status Icon -->
+            <span
+              v-if="item.log.level === 'success'"
+              class="log-icon text-emerald-400"
+            >
+              <svg
+                class="w-3 h-3"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2.5"
+                  d="M5 13l4 4L19 7"
+                />
+              </svg>
+            </span>
+            <span
+              v-else-if="item.log.level === 'error'"
+              class="log-icon text-red-400"
+            >
+              <svg
+                class="w-3 h-3"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2.5"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
+            </span>
+            <span
+              v-else-if="item.log.level === 'warning'"
+              class="log-icon text-amber-400"
+            >
+              <svg
+                class="w-3 h-3"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                />
+              </svg>
+            </span>
+
+            <!-- Message Text with Keyword Highlights -->
+            <span
+              class="log-msg"
+              v-html="highlightEntry(item.log)"
+            />
+          </div>
+        </template>
         <div
-          v-else
-          class="log-line"
-          :class="log.level"
-        >
-          <!-- Timestamp -->
-          <span class="log-time">{{ formatTime(log.timestamp) }}</span>
-
-          <!-- Project Tag -->
-          <span
-            v-if="log.project"
-            class="log-project"
-          >
-            {{ log.project }}
-          </span>
-
-          <!-- Status Icon -->
-          <span
-            v-if="log.level === 'success'"
-            class="log-icon text-emerald-400"
-          >
-            <svg
-              class="w-3 h-3"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2.5"
-                d="M5 13l4 4L19 7"
-              />
-            </svg>
-          </span>
-          <span
-            v-else-if="log.level === 'error'"
-            class="log-icon text-red-400"
-          >
-            <svg
-              class="w-3 h-3"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2.5"
-                d="M6 18L18 6M6 6l12 12"
-              />
-            </svg>
-          </span>
-          <span
-            v-else-if="log.level === 'warning'"
-            class="log-icon text-amber-400"
-          >
-            <svg
-              class="w-3 h-3"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-          </span>
-
-          <!-- Message Text with Keyword Highlights -->
-          <span
-            class="log-msg"
-            v-html="highlightMessage(log.message)"
-          />
-        </div>
+          v-if="bottomSpacerPx > 0"
+          :style="{ height: bottomSpacerPx + 'px' }"
+          aria-hidden="true"
+        />
       </template>
     </div>
 
@@ -345,15 +357,59 @@
 </template>
 
 <script setup lang="ts">
-import { computed, watch, ref, nextTick } from 'vue'
+import { computed, watch, ref, onMounted, onBeforeUnmount } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { useLog } from '@/composables/useLog'
+import type { LogEntry } from '@/types'
 
 const store = useAppStore()
 const { filteredLogs, levelFilter, projectFilter, searchKeyword, counts } = useLog()
 const logContainer = ref<HTMLElement>()
 const autoScroll = ref(true)
 const copied = ref(false)
+
+// Lightweight virtualization state
+const VIRTUALIZE_THRESHOLD = 200
+const EST_ROW_HEIGHT = 22
+const OVERSCAN = 30
+const scrollTop = ref(0)
+const viewportHeight = ref(600)
+let scrollRaf: number | null = null
+let resizeObserver: ResizeObserver | null = null
+
+const htmlCache = new WeakMap<LogEntry, string>()
+const timeCache = new WeakMap<LogEntry, string>()
+
+const windowRange = computed(() => {
+  const total = filteredLogs.value.length
+  if (total <= VIRTUALIZE_THRESHOLD) {
+    return { start: 0, end: total }
+  }
+  const visibleCount = Math.ceil(viewportHeight.value / EST_ROW_HEIGHT) + OVERSCAN * 2
+  if (autoScroll.value) {
+    const start = Math.max(0, total - visibleCount)
+    return { start, end: total }
+  }
+  const start = Math.max(0, Math.floor(scrollTop.value / EST_ROW_HEIGHT) - OVERSCAN)
+  const end = Math.min(total, start + visibleCount)
+  return { start, end }
+})
+
+const visibleItems = computed(() => {
+  const list = filteredLogs.value
+  const { start, end } = windowRange.value
+  const out: Array<{ index: number; log: LogEntry }> = []
+  for (let i = start; i < end; i++) {
+    out.push({ index: i, log: list[i] })
+  }
+  return out
+})
+
+const topSpacerPx = computed(() => windowRange.value.start * EST_ROW_HEIGHT)
+const bottomSpacerPx = computed(() => {
+  const remaining = filteredLogs.value.length - windowRange.value.end
+  return remaining > 0 ? remaining * EST_ROW_HEIGHT : 0
+})
 
 // Extract unique project names from logs
 const logProjects = computed(() => {
@@ -364,7 +420,7 @@ const logProjects = computed(() => {
   return Array.from(names).sort()
 })
 
-function formatTime(ts: string): string {
+function formatTimeRaw(ts: string): string {
   try {
     const d = new Date(ts)
     const h = String(d.getHours()).padStart(2, '0')
@@ -374,6 +430,14 @@ function formatTime(ts: string): string {
   } catch {
     return ts
   }
+}
+
+function formatTime(entry: LogEntry): string {
+  const cached = timeCache.get(entry)
+  if (cached !== undefined) return cached
+  const formatted = formatTimeRaw(entry.timestamp)
+  timeCache.set(entry, formatted)
+  return formatted
 }
 
 function isBannerLog(msg: string): boolean {
@@ -405,6 +469,14 @@ function highlightMessage(rawMsg: string): string {
   return escaped
 }
 
+function highlightEntry(entry: LogEntry): string {
+  const cached = htmlCache.get(entry)
+  if (cached !== undefined) return cached
+  const html = highlightMessage(entry.message)
+  htmlCache.set(entry, html)
+  return html
+}
+
 function resetFilters() {
   projectFilter.value = ''
   levelFilter.value = ''
@@ -414,7 +486,7 @@ function resetFilters() {
 async function copyAllLogs() {
   if (store.logs.length === 0) return
   const text = store.logs
-    .map((l) => `[${formatTime(l.timestamp)}] ${l.project ? `[${l.project}] ` : ''}${l.level.toUpperCase()}: ${l.message}`)
+    .map((l) => `[${formatTime(l)}] ${l.project ? `[${l.project}] ` : ''}${l.level.toUpperCase()}: ${l.message}`)
     .join('\n')
 
   try {
@@ -429,31 +501,59 @@ async function copyAllLogs() {
   }
 }
 
+function scheduleScrollToBottom() {
+  if (scrollRaf !== null) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = null
+    const el = logContainer.value
+    if (el && autoScroll.value) {
+      el.scrollTop = el.scrollHeight
+      scrollTop.value = el.scrollTop
+    }
+  })
+}
+
 function scrollToBottomManual() {
   autoScroll.value = true
-  if (logContainer.value) {
-    logContainer.value.scrollTop = logContainer.value.scrollHeight
-  }
+  scheduleScrollToBottom()
 }
 
 function onScroll() {
-  if (!logContainer.value) return
   const el = logContainer.value
+  if (!el) return
+  scrollTop.value = el.scrollTop
   // If user is within 30px from bottom, keep autoScroll on
   const isBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 30
   autoScroll.value = isBottom
 }
 
 watch(
-  () => store.logs.length,
-  async () => {
+  () => filteredLogs.value.length,
+  () => {
     if (!autoScroll.value) return
-    await nextTick()
-    if (logContainer.value) {
-      logContainer.value.scrollTop = logContainer.value.scrollHeight
-    }
+    scheduleScrollToBottom()
   }
 )
+
+onMounted(() => {
+  const el = logContainer.value
+  if (el) {
+    viewportHeight.value = el.clientHeight || 600
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        if (logContainer.value) {
+          viewportHeight.value = logContainer.value.clientHeight || 600
+        }
+      })
+      resizeObserver.observe(el)
+    }
+  }
+})
+
+onBeforeUnmount(() => {
+  if (scrollRaf !== null) cancelAnimationFrame(scrollRaf)
+  if (resizeObserver) resizeObserver.disconnect()
+})
 </script>
 
 <style scoped>

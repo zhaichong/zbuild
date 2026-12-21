@@ -71,10 +71,18 @@ async function loadTasks() {
   if (loading.value) return
   loading.value = true
   try {
-    tasks.value = await webApi.listTasks()
-    const completed = tasks.value.filter((item) => item.status === 'success').slice(0, 10)
-    for (const task of completed) {
-      if (artifacts.value[task.taskId]) continue
+    const list = await webApi.listTasks()
+    tasks.value = list
+    // Use batched artifacts from listTasks directly; only fall back to getTask if omitted
+    const missing: TaskSummary[] = []
+    for (const task of list) {
+      if (Array.isArray(task.artifacts)) {
+        artifacts.value[task.taskId] = task.artifacts
+      } else if (task.status === 'success' && !artifacts.value[task.taskId]) {
+        missing.push(task)
+      }
+    }
+    for (const task of missing.slice(0, 10)) {
       const detail = await webApi.getTask(task.taskId)
       artifacts.value[task.taskId] = detail.artifacts
     }

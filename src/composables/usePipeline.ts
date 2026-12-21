@@ -196,4 +196,14 @@ export function setupRunListeners() {
       })
     }
   })
+
+  // Recover an active task persisted in sessionStorage after page reload
+  ipc.recoverActiveTask()
+    .then((recovered) => {
+      if (recovered) {
+        const store = useAppStore()
+        store.running = true
+      }
+    })
+    .catch(() => {})
 }

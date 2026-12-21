@@ -170,6 +170,8 @@ export const ipc = {
 
   stopRun: (): Promise<boolean> => webApi.stopRun(),
 
+  recoverActiveTask: (): Promise<boolean> => webApi.recoverActiveTask(),
+
   onRunEvent: (handler: (event: RunEvent) => void): (() => void) =>
     webApi.onRunEvent(handler),
 

@@ -767,15 +767,11 @@ async function executeSaveConfigWithRetry(
   saveLocalCachedPaths(targetSnapshot)
 
   // Choose the exact baseline this queued save was authored against:
-  // - If the previous queued save succeeded and landed cleanly (lastKnownConfig === prevEnqueuedSnapshot),
-  //   diff against prevEnqueuedSnapshot so rapid sequential edits (e.g. pixel -> blob -> pixel) compose cleanly.
-  // - Otherwise (e.g. previous queued save failed with 409 or merged remote changes), diff strictly against
-  //   serverBaseAtEnqueue so we NEVER inherit a rejected target or silently overwrite concurrent remote fields.
-  const canUsePrevEnqueued =
-    Boolean(prevEnqueuedSnapshot) &&
-    lastQueuedSaveSucceeded &&
-    Boolean(lastKnownConfig) &&
-    canonicalEqual(lastKnownConfig, prevEnqueuedSnapshot)
+  // - If the previous queued save succeeded, diff against prevEnqueuedSnapshot so rapid sequential edits
+  //   (including reverts like a: 0 -> 1 -> 0 after a 3-way merge of remote b) compose cleanly.
+  // - If the previous queued save failed (e.g. 409 conflict), diff strictly against serverBaseAtEnqueue
+  //   so we NEVER inherit a rejected target or silently overwrite concurrent remote fields.
+  const canUsePrevEnqueued = Boolean(prevEnqueuedSnapshot) && lastQueuedSaveSucceeded
 
   const effectiveBase = canUsePrevEnqueued ? prevEnqueuedSnapshot : serverBaseAtEnqueue
   let diffOps: ConfigDiffOp[] | null = null

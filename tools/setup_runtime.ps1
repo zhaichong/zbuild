@@ -1,105 +1,105 @@
-# setup_runtime.ps1
-# ---------------------------------------------------------------
-# 下载 Python 3.11 embeddable 并安装必要依赖到 runtime/python/
-# 运行完毕后执行 npm run dist 打包，Python 会自动随安装包分发。
-#
-# 用法：
-#   在项目根目录运行:  .\tools\setup_runtime.ps1
-# ---------------------------------------------------------------
-
 param(
-    [string]$PyVersion = "3.11.9"
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$PyVersion = '3.11.9',
+    [switch]$Force
 )
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$runtime = "$root\runtime\python"
+$id = "$PID-$([guid]::NewGuid())"
+$temp = Join-Path $env:TEMP "zbuild-$id"
+# Keep the final rename on the same volume, even when TEMP is on C:.
+$stage = "$runtime.stage-$id"
+$backup = "$runtime.old-$id"
 
-$ErrorActionPreference = "Stop"
-
-# PS5 compatible path construction (Join-Path only takes 2 args in PS5)
-$ROOT        = (Get-Item (Join-Path $PSScriptRoot "..")).FullName
-$RUNTIME_DIR = "$ROOT\runtime\python"
-New-Item -ItemType Directory -Force -Path $RUNTIME_DIR | Out-Null
-$RUNTIME_DIR = (Get-Item $RUNTIME_DIR).FullName
-$TEMP_ZIP    = "$env:TEMP\zbuild-python-embed.zip"
-$PY_EXE      = "$RUNTIME_DIR\python.exe"
-$PY_URL      = "https://www.python.org/ftp/python/$PyVersion/python-$PyVersion-embed-amd64.zip"
-
-Write-Host ""
-Write-Host "=== zbuild Python Runtime Setup ===" -ForegroundColor Cyan
-Write-Host "Python version : $PyVersion"
-Write-Host "Target dir     : $RUNTIME_DIR"
-Write-Host ""
-
-# ── 1. 下载 embeddable zip ────────────────────────────────────────────────────
-Write-Host "[1/4] Downloading Python $PyVersion embeddable ..." -ForegroundColor Yellow
-if (Test-Path $PY_EXE) {
-    Write-Host "      Already exists, skipping download." -ForegroundColor DarkGray
-} else {
-    try {
-        Invoke-WebRequest -Uri $PY_URL -OutFile $TEMP_ZIP -UseBasicParsing
-    } catch {
-        Write-Host "ERROR: Download failed: $_" -ForegroundColor Red
-        Write-Host "Please download manually from: $PY_URL" -ForegroundColor Red
-        Write-Host "and extract to: $RUNTIME_DIR" -ForegroundColor Red
-        exit 1
-    }
-
-    # ── 2. 解压 ────────────────────────────────────────────────────────────────
-    Write-Host "[2/4] Extracting ..." -ForegroundColor Yellow
-    Expand-Archive -Path $TEMP_ZIP -DestinationPath $RUNTIME_DIR -Force
-    Remove-Item $TEMP_ZIP -Force
-}
-
-# ── 3. 启用 site-packages ────────────────────────────────────────────────────
-# 必须在安装 pip 之前完成，否则 -m pip 找不到已安装的模块。
-# embeddable Python 的 pth 文件名形如 python311._pth（注意下划线）。
-Write-Host "[3/4] Enabling site-packages ..." -ForegroundColor Yellow
-$pthFiles = Get-ChildItem "$RUNTIME_DIR" -Filter "python3*._pth" -ErrorAction SilentlyContinue
-if (-not $pthFiles) {
-    # 兜底：扫描所有 ._pth 文件
-    $pthFiles = Get-ChildItem "$RUNTIME_DIR" -Filter "*._pth" -ErrorAction SilentlyContinue
-}
-if ($pthFiles) {
-    foreach ($pthFile in $pthFiles) {
-        $content = Get-Content $pthFile.FullName -Raw -Encoding Ascii
-        if ($content -match '#import site') {
-            $content = $content -replace '#import site', 'import site'
-            Set-Content -Path $pthFile.FullName -Value $content -Encoding Ascii -NoNewline
-            Write-Host "      Patched: $($pthFile.Name)" -ForegroundColor Green
-        } else {
-            Write-Host "      Already enabled: $($pthFile.Name)" -ForegroundColor DarkGray
+function Get-Download($Uri, $File) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            Invoke-WebRequest -Uri $Uri -OutFile $File -UseBasicParsing -TimeoutSec 90
+            if (!(Get-Item -LiteralPath $File).Length) { throw 'Empty download' }
+            if ($File.EndsWith('.zip')) {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $zip = [IO.Compression.ZipFile]::OpenRead($File)
+                try {
+                    if (!$zip.GetEntry('python.exe').Length) { throw 'Missing python.exe' }
+                } finally { $zip.Dispose() }
+            } else {
+                if (!(Select-String -LiteralPath $File -Pattern '^def (main|bootstrap)\(' -Quiet)) {
+                    throw 'Unexpected get-pip.py content'
+                }
+                & "$stage\python.exe" -m py_compile $File
+                if ($LASTEXITCODE) { throw 'Invalid get-pip.py syntax' }
+            }
+            return
+        } catch {
+            if ($attempt -eq 3) { throw "Download failed ($Uri): $_" }
+            Write-Warning "Retrying $Uri after $_"
+            Start-Sleep -Seconds (2 * $attempt)
         }
     }
-} else {
-    Write-Host "      WARNING: No ._pth file found in $RUNTIME_DIR" -ForegroundColor DarkYellow
-    Get-ChildItem $RUNTIME_DIR | Select-Object Name | ForEach-Object { Write-Host "        $($_.Name)" }
 }
 
-# ── 4. 安装 pip + 依赖包 ──────────────────────────────────────────────────────
-Write-Host "[4/4] Installing pip and required packages ..." -ForegroundColor Yellow
+# Read the actual project requirements with Python 3.11+ tomllib.
+$readSpecs = "import sys,tomllib; print(*tomllib.load(open(sys.argv[1],'rb'))['project']['dependencies'],sep='\n')"
+$verify = @"
+import sys
+from importlib.metadata import version
+from pip._vendor.packaging.requirements import Requirement
+for spec in map(Requirement, sys.argv[1:]):
+    if not spec.specifier.contains(version(spec.name)):
+        sys.exit('Missing or incompatible dependency: ' + str(spec))
+import aiohttp, openpyxl, paramiko, pymysql
+"@
 
-# 检查 pip 是否已安装。PowerShell 在 ErrorActionPreference=Stop 时会把
-# ``python -m pip`` 的首次失败当作脚本异常，因此直接检查安装目录。
-$hasPip = Test-Path "$RUNTIME_DIR\Lib\site-packages\pip"
-if (-not $hasPip) {
-    $getPipPath = Join-Path $env:TEMP "get-pip.py"
-    Write-Host "      Downloading get-pip.py ..." -ForegroundColor DarkGray
-    Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $getPipPath -UseBasicParsing
-    & $PY_EXE $getPipPath --no-warn-script-location 2>&1 | Write-Host
-    Remove-Item $getPipPath -Force -ErrorAction SilentlyContinue
+try {
+    $exe = "$runtime\python.exe"
+    if (!$Force -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        $specs = & $exe -B -c $readSpecs "$root\pyproject.toml"
+        if (!$LASTEXITCODE -and $specs) {
+            & $exe -B -c $verify @specs
+            if (!$LASTEXITCODE) {
+                Write-Host 'Python runtime dependencies are current.'
+                exit 0
+            }
+        }
+    }
+
+    [IO.Directory]::CreateDirectory($temp) | Out-Null
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    Get-Download "https://www.python.org/ftp/python/$PyVersion/python-$PyVersion-embed-amd64.zip" "$temp\python.zip"
+    Expand-Archive -LiteralPath "$temp\python.zip" -DestinationPath $stage
+    $exe = "$stage\python.exe"
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Missing staged Python' }
+    $pth = Get-ChildItem -LiteralPath $stage -Filter 'python*._pth' -File
+    if (!$pth) { throw 'Missing embedded Python path configuration' }
+    foreach ($file in $pth) {
+        $content = Get-Content -LiteralPath $file.FullName -Raw -Encoding Ascii
+        Set-Content -LiteralPath $file.FullName -Value ($content -replace '#import site','import site') -Encoding Ascii -NoNewline
+    }
+    $specs = & $exe -B -c $readSpecs "$root\pyproject.toml"
+    if ($LASTEXITCODE -or !$specs) { throw 'Cannot read project dependencies with staged Python (requires 3.11+)' }
+    Get-Download 'https://bootstrap.pypa.io/get-pip.py' "$temp\get-pip.py"
+    & $exe "$temp\get-pip.py" --no-warn-script-location
+    if ($LASTEXITCODE) { throw 'pip bootstrap failed' }
+    & $exe -m pip install --no-warn-script-location @specs
+    if ($LASTEXITCODE) { throw 'pip install failed' }
+    & $exe -B -c $verify @specs
+    if ($LASTEXITCODE) { throw 'Dependency version or import verification failed' }
+
+    if (Test-Path -LiteralPath $runtime) { [IO.Directory]::Move($runtime, $backup) }
+    try { [IO.Directory]::Move($stage, $runtime) }
+    catch {
+        if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $runtime) }
+        throw
+    }
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+    Write-Host "Python ready at $runtime"
+} catch {
+    Write-Host "Runtime setup failed: $_" -ForegroundColor Red
+    exit 1
+} finally {
+    foreach ($path in @($temp, $stage)) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
 }
-
-# 安装运行时依赖。aiohttp 是 Web 服务启动所必需的，不能只存在于开发机。
-Write-Host "      Installing packages: aiohttp openpyxl paramiko pymysql ..." -ForegroundColor DarkGray
-& $PY_EXE -m pip install aiohttp openpyxl paramiko pymysql --no-warn-script-location 2>&1 | Write-Host
-
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "WARNING: Some packages may not have installed correctly." -ForegroundColor DarkYellow
-    Write-Host "         Try running manually: $PY_EXE -m pip install openpyxl paramiko" -ForegroundColor DarkYellow
-}
-
-Write-Host ""
-Write-Host "=== Setup Complete ===" -ForegroundColor Green
-Write-Host "Python runtime is ready at: $RUNTIME_DIR"
-Write-Host ""
-Write-Host "Next steps:"
-Write-Host "  npm run dist    -- build and package the installer"
-Write-Host ""

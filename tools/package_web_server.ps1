@@ -1,59 +1,94 @@
-# Build a self-contained zbuild Web Server folder for a Windows machine with no runtimes installed.
+# Publish a new self-contained Windows folder only after all checks pass.
 param(
-    [string]$OutputDir = "",
-    [string]$GitSource = "D:\application\Git",
-    [string]$SvnSource = "C:\Program Files\SlikSvn"
+    [string]$OutputDir,
+    [string]$GitSource,
+    [string]$SvnSource,
+    [switch]$SkipBuild,
+    [switch]$SkipRuntimeSetup
 )
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+if (!$OutputDir) { $OutputDir = "$root\release\zbuild-web-server-$(Get-Date -Format yyyyMMdd-HHmmss)" }
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir).TrimEnd('\')
+if (Test-Path -LiteralPath $OutputDir) { throw "Output directory already exists: $OutputDir" }
 
-$ErrorActionPreference = "Stop"
-$ROOT = (Get-Item (Join-Path $PSScriptRoot "..")).FullName
-if (-not $OutputDir) {
-    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $OutputDir = Join-Path $ROOT "release\zbuild-web-server-$stamp"
+function Find-Installation($Name, $Source, $RelativeExe, $Defaults) {
+    $command = Get-Command "$Name.exe" -CommandType Application -ErrorAction SilentlyContinue
+    $candidates = @($Source)
+    if ($command) { $candidates += $command.Path | Split-Path | Split-Path }
+    foreach ($path in ($candidates + $Defaults)) {
+        if ($path -and (Test-Path -LiteralPath "$path\$RelativeExe" -PathType Leaf)) {
+            return (Get-Item -LiteralPath $path).FullName
+        }
+    }
+    throw "Cannot locate $Name. Specify -$($Name)Source containing $RelativeExe."
 }
-$OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 
-if (Test-Path $OutputDir) { throw "Output directory already exists: $OutputDir" }
-if (-not (Test-Path "$GitSource\cmd\git.exe")) { throw "Git executable not found: $GitSource\cmd\git.exe" }
-if (-not (Test-Path "$SvnSource\bin\svn.exe")) { throw "SVN executable not found: $SvnSource\bin\svn.exe" }
-
-Write-Host "[1/5] Build frontend..." -ForegroundColor Cyan
-Push-Location $ROOT
-try { & npm.cmd run build } finally { Pop-Location }
-if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
-
-Write-Host "[2/5] Prepare embedded Python dependencies..." -ForegroundColor Cyan
-& powershell -ExecutionPolicy Bypass -File "$ROOT\tools\setup_runtime.ps1"
-if ($LASTEXITCODE -ne 0) { throw "Python runtime setup failed" }
-
-Write-Host "[3/5] Assemble package..." -ForegroundColor Cyan
-New-Item -ItemType Directory -Path $OutputDir | Out-Null
-foreach ($name in @("dist", "scripts", "references", "runtime")) {
-    Copy-Item -Recurse -Force "$ROOT\$name" (Join-Path $OutputDir $name)
+function Copy-Tree($Source, $Destination, $Exclude = @()) {
+    $options = @('/MIR','/MT:16','/XJ','/R:2','/W:1','/NFL','/NDL','/NP','/NJH','/NJS')
+    if ($Source -ne "$root\dist") {
+        $options += @('/XD','__pycache__','.pytest_cache','.git','.zbuild-data') + $Exclude
+        $options += @('/XF','*.pyc','*.pyo','*.tmp','*.log','*.bak','__editable__*','.env*','ssh_known_hosts','tool-config.json','build-history.json')
+    }
+    & robocopy.exe $Source $Destination @options
+    if ($LASTEXITCODE -lt 0 -or $LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE): $Source" }
 }
-Copy-Item -Force "$ROOT\tools\start_web.bat" (Join-Path $OutputDir "Start-Web.bat")
-Copy-Item -Recurse -Force $GitSource (Join-Path $OutputDir "runtime\git")
-Copy-Item -Recurse -Force $SvnSource (Join-Path $OutputDir "runtime\svn")
-Get-ChildItem -Path "$OutputDir\scripts" -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force
-Get-ChildItem -Path "$OutputDir\scripts" -File -Filter "*.pyc" -Recurse | Remove-Item -Force
 
-$readme = "zbuild Web Server deployment package`r`n`r`n" +
-    "1. Copy this folder to the server, for example D:\zbuild-web-server.`r`n" +
-    "2. Run Start-Web.bat. It creates .zbuild-data\web-config.json on first start.`r`n" +
-    "3. Configure project root, SVN URL and personal SVN credentials in the browser settings.`r`n" +
-    "4. Allow TCP 8000 in Windows Firewall if LAN users cannot connect.`r`n`r`n" +
-    "The package includes Python, Node, Git and SVN. Project repositories must still be reachable from the server."
-Set-Content -Path (Join-Path $OutputDir "DEPLOYMENT.txt") -Value $readme -Encoding utf8
+$GitSource = Find-Installation Git $GitSource 'cmd\git.exe' @("$env:ProgramFiles\Git","$env:LOCALAPPDATA\Programs\Git",'D:\application\Git')
+$SvnSource = Find-Installation Svn $SvnSource 'bin\svn.exe' @("$env:ProgramFiles\SlikSvn","$env:ProgramFiles\TortoiseSVN",'D:\application\SlikSvn')
+foreach ($source in @("$root\dist", "$root\scripts", "$root\references", "$root\runtime", $GitSource, $SvnSource)) {
+    if ($OutputDir.StartsWith("$source\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Output cannot be inside a source directory: $source"
+    }
+}
 
-Write-Host "[4/5] Verify package runtime..." -ForegroundColor Cyan
-$env:ZBUILD_RESOURCES_DIR = $OutputDir
-$env:PATH = "$OutputDir\runtime\git\cmd;$OutputDir\runtime\git\bin;$OutputDir\runtime\svn\bin;$OutputDir\runtime\node;$env:PATH"
-& "$OutputDir\runtime\python\python.exe" -c "import aiohttp; print('aiohttp', aiohttp.__version__)"
-if ($LASTEXITCODE -ne 0) { throw "Bundled Python cannot import aiohttp" }
-& "$OutputDir\runtime\git\cmd\git.exe" --version
-& "$OutputDir\runtime\svn\bin\svn.exe" --version --quiet
-& "$OutputDir\runtime\node\node.exe" --version
-if ($LASTEXITCODE -ne 0) { throw "Bundled Node verification failed" }
+Push-Location -LiteralPath $root
+$stage = "$OutputDir.stage-$([guid]::NewGuid())"
+$oldResources = $env:ZBUILD_RESOURCES_DIR
+$oldData = $env:ZBUILD_DATA_DIR
+$oldPath = $env:PATH
+try {
+    if (!$SkipBuild) {
+        & npm.cmd run build
+        if ($LASTEXITCODE) { throw 'Frontend build failed' }
+    }
+    if (!(Test-Path -LiteralPath "$root\dist\index.html" -PathType Leaf)) { throw 'Missing dist/index.html' }
+    if (!$SkipRuntimeSetup) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\tools\setup_runtime.ps1"
+        if ($LASTEXITCODE) { throw 'Runtime setup failed' }
+    }
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    Copy-Tree "$root\dist" "$stage\dist"
+    Copy-Tree "$root\scripts" "$stage\scripts" @("$root\scripts\tests")
+    Copy-Tree "$root\references" "$stage\references" @("$root\references\history", "$root\references\templates")
+    Copy-Tree "$root\runtime" "$stage\runtime" @("$root\runtime\git","$root\runtime\svn",'python.stage-*','python.old-*')
+    Copy-Tree $GitSource "$stage\runtime\git"
+    Copy-Tree $SvnSource "$stage\runtime\svn"
+    Copy-Item -LiteralPath "$root\tools\start_web.bat" -Destination "$stage\Start-Web.bat"
+    @"
+Copy this folder to the server and run Start-Web.bat.
+Configure project root, SVN URL and credentials in the browser settings.
+Local settings are stored under .zbuild-data. Allow TCP 8000 for LAN access if needed.
+Python, Node, Git and SVN are included. Project repositories must be reachable.
+"@ | Set-Content -LiteralPath "$stage\DEPLOYMENT.txt" -Encoding UTF8
 
-Write-Host "[5/5] Complete" -ForegroundColor Green
-Write-Host "Package: $OutputDir" -ForegroundColor Green
+    $env:ZBUILD_RESOURCES_DIR = $stage
+    $env:ZBUILD_DATA_DIR = "$stage\.zbuild-data"
+    $env:PATH = "$stage\runtime\git\cmd;$stage\runtime\git\bin;$stage\runtime\svn\bin;$stage\runtime\node;$oldPath"
+    & "$stage\runtime\git\cmd\git.exe" --version
+    if ($LASTEXITCODE) { throw 'Bundled Git verification failed' }
+    & "$stage\runtime\svn\bin\svn.exe" --version --quiet
+    if ($LASTEXITCODE) { throw 'Bundled SVN verification failed' }
+    & "$stage\runtime\node\node.exe" --version
+    if ($LASTEXITCODE) { throw 'Bundled Node verification failed' }
+    & "$stage\runtime\python\python.exe" -B -c "import os,sys; sys.path.insert(0,os.path.join(os.environ['ZBUILD_RESOURCES_DIR'],'scripts')); import aiohttp,openpyxl,paramiko,pymysql; import server.app"
+    if ($LASTEXITCODE) { throw 'Bundled Python or server import failed' }
+    [IO.Directory]::Move($stage, $OutputDir)
+    Write-Host "Package: $OutputDir"
+} finally {
+    $env:ZBUILD_RESOURCES_DIR = $oldResources
+    $env:ZBUILD_DATA_DIR = $oldData
+    $env:PATH = $oldPath
+    Pop-Location
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -Recurse }
+}

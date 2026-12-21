@@ -531,6 +531,7 @@ function getWebSocket(): Promise<WebSocket> {
 let configRevision = '0'
 let lastKnownConfig: AppConfig | null = null
 let latestEnqueuedTarget: AppConfig | null = null
+let lastQueuedSaveSucceeded = true
 let pendingSaveCount = 0
 let saveConfigChain: Promise<unknown> = Promise.resolve()
 
@@ -645,16 +646,49 @@ function deleteAtPath(obj: Record<string, unknown>, path: string[]): void {
   delete cursor[path[path.length - 1]]
 }
 
+function hasAncestorConflict(
+  base: Record<string, unknown>,
+  remote: Record<string, unknown>,
+  path: string[],
+): boolean {
+  for (let depth = 1; depth < path.length; depth++) {
+    const ancestorPath = path.slice(0, depth)
+    const baseAnc = getAtPath(base, ancestorPath)
+    const remoteAnc = getAtPath(remote, ancestorPath)
+
+    if (baseAnc.exists && isPlainObject(baseAnc.value)) {
+      if (!remoteAnc.exists || !isPlainObject(remoteAnc.value)) {
+        return true
+      }
+    } else if (
+      remoteAnc.exists &&
+      !isPlainObject(remoteAnc.value) &&
+      !canonicalEqual(remoteAnc.value, baseAnc.value)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function applyThreeWayMerge(
+  base: AppConfig,
   remote: AppConfig,
   diffOps: ConfigDiffOp[],
 ): { merged: AppConfig; conflicts: string[] } {
+  const baseObj = base as unknown as Record<string, unknown>
+  const remoteObj = remote as unknown as Record<string, unknown>
   const merged = cloneJson(remote) as unknown as Record<string, unknown>
   const conflicts: string[] = []
 
   for (let i = 0; i < diffOps.length; i++) {
     const op = diffOps[i]
-    const remoteEntry = getAtPath(merged, op.path)
+    if (op.path.length > 1 && hasAncestorConflict(baseObj, remoteObj, op.path)) {
+      conflicts.push(op.path.join('.'))
+      continue
+    }
+
+    const remoteEntry = getAtPath(remoteObj, op.path)
     const remoteVal = remoteEntry.exists ? remoteEntry.value : undefined
 
     if (op.type === 'delete') {
@@ -727,18 +761,62 @@ function isRevisionConflict(err: unknown): boolean {
 
 async function executeSaveConfigWithRetry(
   targetSnapshot: AppConfig,
-  enqueueBase: AppConfig | null,
-  enqueueDiffOps: ConfigDiffOp[] | null,
+  serverBaseAtEnqueue: AppConfig | null,
+  prevEnqueuedSnapshot: AppConfig | null,
 ): Promise<AppConfig> {
   saveLocalCachedPaths(targetSnapshot)
 
-  // If a prior queued save already updated lastKnownConfig since enqueue, compose disjoint local ops cleanly
+  // Choose the exact baseline this queued save was authored against:
+  // - If the previous queued save succeeded and landed cleanly (lastKnownConfig === prevEnqueuedSnapshot),
+  //   diff against prevEnqueuedSnapshot so rapid sequential edits (e.g. pixel -> blob -> pixel) compose cleanly.
+  // - Otherwise (e.g. previous queued save failed with 409 or merged remote changes), diff strictly against
+  //   serverBaseAtEnqueue so we NEVER inherit a rejected target or silently overwrite concurrent remote fields.
+  const canUsePrevEnqueued =
+    Boolean(prevEnqueuedSnapshot) &&
+    lastQueuedSaveSucceeded &&
+    Boolean(lastKnownConfig) &&
+    canonicalEqual(lastKnownConfig, prevEnqueuedSnapshot)
+
+  const effectiveBase = canUsePrevEnqueued ? prevEnqueuedSnapshot : serverBaseAtEnqueue
+  let diffOps: ConfigDiffOp[] | null = null
+  if (effectiveBase) {
+    diffOps = []
+    collectDiffOps(
+      effectiveBase as unknown as Record<string, unknown>,
+      targetSnapshot as unknown as Record<string, unknown>,
+      [],
+      diffOps,
+    )
+  }
+
+  // If lastKnownConfig has moved ahead of effectiveBase (e.g. prior queued save refreshed on 409 or merged remote),
+  // merge our local diff onto lastKnownConfig BEFORE sending PUT — and throw 409 immediately on conflict.
   let payloadConfig: AppConfig = cloneJson(targetSnapshot)
-  if (enqueueDiffOps && lastKnownConfig && enqueueBase && !canonicalEqual(lastKnownConfig, enqueueBase)) {
-    const composed = applyThreeWayMerge(lastKnownConfig, enqueueDiffOps)
-    if (composed.conflicts.length === 0) {
-      payloadConfig = composed.merged
+  if (lastKnownConfig && (!effectiveBase || !canonicalEqual(lastKnownConfig, effectiveBase))) {
+    if (!effectiveBase || !diffOps) {
+      lastQueuedSaveSucceeded = false
+      throw new ApiError('配置已被其他会话修改，且缺少本地变更基线，请刷新后重试', {
+        status: 409,
+        code: 'revision_conflict',
+      })
     }
+    if (diffOps.length === 0) {
+      lastQueuedSaveSucceeded = true
+      return cloneJson(lastKnownConfig)
+    }
+    const composed = applyThreeWayMerge(effectiveBase, lastKnownConfig, diffOps)
+    if (composed.conflicts.length > 0) {
+      lastQueuedSaveSucceeded = false
+      throw new ApiError(
+        `配置存在并发冲突（冲突字段: ${composed.conflicts.join(', ')}），请刷新页面后重试`,
+        {
+          status: 409,
+          code: 'revision_conflict',
+          details: { conflicts: composed.conflicts },
+        },
+      )
+    }
+    payloadConfig = composed.merged
   }
 
   for (let attempt = 0; attempt <= MAX_CONFIG_CONFLICT_RETRIES; attempt++) {
@@ -751,6 +829,7 @@ async function executeSaveConfigWithRetry(
       response.config.systemConfigEditable = response.systemConfigEditable
       applyLocalCachedPaths(response.config)
       lastKnownConfig = cloneJson(response.config)
+      lastQueuedSaveSucceeded = true
       return response.config
     } catch (err: unknown) {
       if (isRevisionConflict(err) && attempt < MAX_CONFIG_CONFLICT_RETRIES) {
@@ -760,19 +839,22 @@ async function executeSaveConfigWithRetry(
         applyLocalCachedPaths(latest.config)
         lastKnownConfig = cloneJson(latest.config)
 
-        if (!enqueueDiffOps) {
+        if (!effectiveBase || !diffOps) {
+          lastQueuedSaveSucceeded = false
           throw new ApiError('配置已被其他会话修改，且缺少本地变更基线，请刷新后重试', {
             status: 409,
             code: 'revision_conflict',
           })
         }
 
-        if (enqueueDiffOps.length === 0) {
+        if (diffOps.length === 0) {
+          lastQueuedSaveSucceeded = true
           return latest.config
         }
 
-        const { merged, conflicts } = applyThreeWayMerge(latest.config, enqueueDiffOps)
+        const { merged, conflicts } = applyThreeWayMerge(effectiveBase, latest.config, diffOps)
         if (conflicts.length > 0) {
+          lastQueuedSaveSucceeded = false
           throw new ApiError(
             `配置存在并发冲突（冲突字段: ${conflicts.join(', ')}），请刷新页面后重试`,
             {
@@ -787,10 +869,12 @@ async function executeSaveConfigWithRetry(
         await sleep(80 + Math.floor(Math.random() * 80))
         continue
       }
+      lastQueuedSaveSucceeded = false
       throw err
     }
   }
 
+  lastQueuedSaveSucceeded = false
   throw new ApiError('配置保存冲突，请刷新后重试', { status: 409, code: 'revision_conflict' })
 }
 
@@ -899,34 +983,29 @@ export const webApi = {
     lastKnownConfig = cloneJson(response.config)
     if (pendingSaveCount === 0) {
       latestEnqueuedTarget = null
+      lastQueuedSaveSucceeded = true
     }
     return response.config
   },
 
   saveConfig: (config: AppConfig): Promise<AppConfig> => {
     const targetSnapshot = cloneJson(config)
-    const effectiveBase = pendingSaveCount > 0 && latestEnqueuedTarget ? latestEnqueuedTarget : lastKnownConfig
-    const enqueueBase = effectiveBase ? cloneJson(effectiveBase) : null
-    let enqueueDiffOps: ConfigDiffOp[] | null = null
-    if (enqueueBase) {
-      enqueueDiffOps = []
-      collectDiffOps(
-        enqueueBase as unknown as Record<string, unknown>,
-        targetSnapshot as unknown as Record<string, unknown>,
-        [],
-        enqueueDiffOps,
-      )
-    }
+    const serverBaseAtEnqueue = lastKnownConfig ? cloneJson(lastKnownConfig) : null
+    const prevEnqueuedSnapshot =
+      pendingSaveCount > 0 && latestEnqueuedTarget ? cloneJson(latestEnqueuedTarget) : null
     latestEnqueuedTarget = cloneJson(targetSnapshot)
     pendingSaveCount++
 
     const run = saveConfigChain
       .catch(() => undefined)
-      .then(() => executeSaveConfigWithRetry(targetSnapshot, enqueueBase, enqueueDiffOps))
+      .then(() =>
+        executeSaveConfigWithRetry(targetSnapshot, serverBaseAtEnqueue, prevEnqueuedSnapshot),
+      )
       .finally(() => {
         pendingSaveCount = Math.max(0, pendingSaveCount - 1)
         if (pendingSaveCount === 0) {
           latestEnqueuedTarget = null
+          lastQueuedSaveSucceeded = true
         }
       })
     saveConfigChain = run

@@ -490,8 +490,12 @@ function scheduleAutoSave() {
     autoSaveInFlight = true
     try {
       await saveConfig(store.config)
-    } catch (e) {
+    } catch (e: unknown) {
       console.warn('Auto-save config failed:', e)
+      const msg = e instanceof Error ? e.message : String(e)
+      if (msg.includes('冲突')) {
+        store.showToast(msg, 'warning')
+      }
     } finally {
       autoSaveInFlight = false
     }
@@ -608,7 +612,13 @@ function onPickerChoose(value: string) {
     store.config.form.orderNo = cleanVal
     store.showToast(`已选择订单号: ${cleanVal}`, 'success')
   }
-  saveConfig(store.config).catch((e) => console.warn('Auto save failed:', e))
+  saveConfig(store.config).catch((e: unknown) => {
+    console.warn('Auto save failed:', e)
+    const msg = e instanceof Error ? e.message : String(e)
+    if (msg.includes('冲突')) {
+      store.showToast(msg, 'warning')
+    }
+  })
 }
 
 const creatingOrderDir = ref(false)

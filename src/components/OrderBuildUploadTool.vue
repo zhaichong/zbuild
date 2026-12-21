@@ -51,7 +51,10 @@ const activeSelection = computed(() => selectedProjects.value.find((item) => ite
 const activeProjectName = computed(() => activeSelection.value?.name || '等待选择项目'); const activeBranch = computed(() => activeSelection.value?.branch || '—')
 const displaySteps = computed<StepState[]>(() => activeState.value?.steps || []); const completedSteps = computed(() => displaySteps.value.filter((step) => step.status === 'done' || step.status === 'skipped').length); const activeStepLabel = computed(() => activeState.value?.currentStep || (store.running ? '正在准备任务…' : '准备就绪'))
 const targetPath = computed(() => `SVN / ${hospitalName.value || '未选择医院'} / ${orderNo.value || '未选择订单'}`)
-const latestLogs = computed(() => store.logs.slice(-8).map((log, index) => ({ id: `${log.timestamp}-${index}`, level: log.level, message: log.message, time: new Date(log.timestamp).toLocaleTimeString('zh-CN', { hour12: false }) })))
+const latestLogs = computed(() => {
+  void store.logVersion
+  return store.logs.slice(-8).map((log, index) => ({ id: `${log.timestamp}-${index}`, level: log.level, message: log.message, time: new Date(log.timestamp).toLocaleTimeString('zh-CN', { hour12: false }) }))
+})
 const filteredPickerItems = computed(() => pickerItems.value.filter((item) => item.toLowerCase().includes(pickerQuery.value.toLowerCase()))); const filteredProjects = computed(() => store.projects.filter((project) => project.projectName.toLowerCase().includes(projectQuery.value.toLowerCase()))); const draftCount = computed(() => Object.values(draftBranches).filter(Boolean).length)
 function openProjectPicker() {
   Object.keys(draftBranches).forEach((name) => { draftBranches[name] = '' })

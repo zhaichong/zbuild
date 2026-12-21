@@ -481,8 +481,12 @@ async function onSetMode(mode: UploadMode) {
   store.config.uploadToServer = mode === 'server'
   try {
     await saveConfig(store.config)
-  } catch (e) {
+  } catch (e: unknown) {
     console.warn('Auto save config mode failed:', e)
+    const msg = e instanceof Error ? e.message : String(e)
+    if (msg.includes('冲突')) {
+      store.showToast(msg, 'warning')
+    }
   }
 }
 

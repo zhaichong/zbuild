@@ -37,6 +37,7 @@ export const useAppStore = defineStore('app', () => {
   const running = ref(false)
   const projectStates = ref<Record<string, ProjectRunState>>({})
   const logs = shallowRef<LogEntry[]>([])
+  const logVersion = ref(0)
   const logCounts = ref<LogCounts>({ all: 0, info: 0, success: 0, warning: 0, error: 0 })
   const logProjects = ref<string[]>([])
   const _logProjectCounts = new Map<string, number>()
@@ -157,6 +158,7 @@ export const useAppStore = defineStore('app', () => {
     if (!_trimLogsIfNeeded()) {
       triggerRef(logs)
     }
+    logVersion.value++
   }
 
   function addLogs(entries: LogEntry[]) {
@@ -174,6 +176,7 @@ export const useAppStore = defineStore('app', () => {
     if (!_trimLogsIfNeeded()) {
       triggerRef(logs)
     }
+    logVersion.value++
   }
 
   function clearLogs() {
@@ -181,6 +184,7 @@ export const useAppStore = defineStore('app', () => {
     logCounts.value = { all: 0, info: 0, success: 0, warning: 0, error: 0 }
     _logProjectCounts.clear()
     logProjects.value = []
+    logVersion.value++
   }
 
   function resetRunState() {
@@ -262,6 +266,7 @@ export const useAppStore = defineStore('app', () => {
     running,
     projectStates,
     logs,
+    logVersion,
     logCounts,
     logProjects,
     hasErrorLogs,

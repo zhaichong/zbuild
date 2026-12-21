@@ -589,7 +589,7 @@ function onScroll() {
 }
 
 watch(
-  () => filteredLogs.value.length,
+  [() => filteredLogs.value.length, () => store.logVersion],
   () => {
     if (!autoScroll.value) return
     scheduleScrollToBottom()

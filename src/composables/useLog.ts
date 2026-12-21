@@ -20,6 +20,7 @@ export function useLog() {
   const searchKeyword = ref<string>('')
 
   const counts = computed(() => {
+    void store.logVersion
     const proj = projectFilter.value
     if (!proj) {
       return store.logCounts
@@ -43,13 +44,16 @@ export function useLog() {
   })
 
   const filteredLogs = computed(() => {
+    // Track explicit logVersion so Vue always recomputes on in-place shallowRef appends
+    void store.logVersion
     const proj = projectFilter.value
     const lvl = levelFilter.value
     const q = searchKeyword.value.trim().toLowerCase()
 
-    // Fast path: no active filters — avoid cloning up to 10,000 entries every frame
+    // Unfiltered fast path: return a fresh shallow copy so downstream computeds and
+    // watchers never bail out on Object.is(oldArr, newArr) === true
     if (!proj && !lvl && !q) {
-      return store.logs
+      return store.logs.slice()
     }
 
     const list = store.logs

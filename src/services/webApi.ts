@@ -24,6 +24,7 @@ const TERMINAL_TASK_STATUSES = new Set(['success', 'failed', 'cancelled', 'inter
 
 const WS_HEARTBEAT_INTERVAL_MS = 15_000
 const WS_STALE_TIMEOUT_MS = 35_000
+const WS_HANDSHAKE_TIMEOUT_MS = 10_000
 const LIVENESS_POLL_INTERVAL_MS = 5_000
 const MAX_RECONNECT_DELAY_MS = 30_000
 const MAX_CONFIG_CONFLICT_RETRIES = 3
@@ -37,13 +38,18 @@ export class ApiError extends Error {
   status?: number
   code?: string
   isTimeout: boolean
+  details?: Record<string, unknown>
 
-  constructor(message: string, options: { status?: number; code?: string; isTimeout?: boolean } = {}) {
+  constructor(
+    message: string,
+    options: { status?: number; code?: string; isTimeout?: boolean; details?: Record<string, unknown> } = {},
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = options.status
     this.code = options.code
     this.isTimeout = Boolean(options.isTimeout)
+    this.details = options.details
   }
 }
 
@@ -405,15 +411,26 @@ function getWebSocket(): Promise<WebSocket> {
 
   wsConnectingPromise = new Promise<WebSocket>((resolve, reject) => {
     let settled = false
+    let handshakeTimer: number | null = null
+
+    const clearHandshakeTimer = () => {
+      if (handshakeTimer !== null) {
+        window.clearTimeout(handshakeTimer)
+        handshakeTimer = null
+      }
+    }
+
     const settleResolve = (ws: WebSocket) => {
       if (settled) return
       settled = true
+      clearHandshakeTimer()
       wsConnectingPromise = null
       resolve(ws)
     }
     const settleReject = (err: unknown) => {
       if (settled) return
       settled = true
+      clearHandshakeTimer()
       wsConnectingPromise = null
       reject(err)
     }
@@ -421,6 +438,22 @@ function getWebSocket(): Promise<WebSocket> {
     try {
       const ws = new WebSocket(getWsUrl())
       activeWs = ws
+
+      if (typeof window !== 'undefined') {
+        handshakeTimer = window.setTimeout(() => {
+          if (settled || activeWs !== ws) return
+          activeWs = null
+          settleReject(new Error('WebSocket handshake timeout'))
+          try {
+            ws.close()
+          } catch {
+            // ignore
+          }
+          if (currentTaskId) {
+            scheduleReconnect()
+          }
+        }, WS_HANDSHAKE_TIMEOUT_MS)
+      }
 
       ws.onopen = () => {
         if (activeWs !== ws) {
@@ -493,10 +526,162 @@ function getWebSocket(): Promise<WebSocket> {
 }
 
 // ---------------------------------------------------------------------------
-// Config revision & single-flight save queue
+// Config revision, baseline tracking & single-flight 3-way-merge save queue
 // ---------------------------------------------------------------------------
 let configRevision = '0'
+let lastKnownConfig: AppConfig | null = null
+let latestEnqueuedTarget: AppConfig | null = null
+let pendingSaveCount = 0
 let saveConfigChain: Promise<unknown> = Promise.resolve()
+
+const IGNORED_DIFF_KEYS = new Set(['systemConfigEditable'])
+
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function canonicalEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!canonicalEqual(a[i], b[i])) return false
+    }
+    return true
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keysA = Object.keys(a)
+    const keysB = Object.keys(b)
+    if (keysA.length !== keysB.length) return false
+    for (let i = 0; i < keysA.length; i++) {
+      const k = keysA[i]
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false
+      if (!canonicalEqual(a[k], b[k])) return false
+    }
+    return true
+  }
+  return false
+}
+
+interface ConfigDiffOp {
+  path: string[]
+  type: 'set' | 'delete'
+  baseValue: unknown
+  localValue?: unknown
+}
+
+function collectDiffOps(
+  base: Record<string, unknown>,
+  local: Record<string, unknown>,
+  prefix: string[],
+  out: ConfigDiffOp[],
+): void {
+  const keys = new Set([...Object.keys(base), ...Object.keys(local)])
+  for (const key of keys) {
+    if (prefix.length === 0 && IGNORED_DIFF_KEYS.has(key)) continue
+    const hasBase = Object.prototype.hasOwnProperty.call(base, key)
+    const hasLocal = Object.prototype.hasOwnProperty.call(local, key)
+    const baseVal = base[key]
+    const localVal = local[key]
+
+    if (!hasLocal) {
+      if (hasBase && baseVal !== undefined) {
+        out.push({ path: [...prefix, key], type: 'delete', baseValue: baseVal })
+      }
+      continue
+    }
+
+    if (!hasBase) {
+      if (localVal !== undefined) {
+        out.push({ path: [...prefix, key], type: 'set', baseValue: undefined, localValue: localVal })
+      }
+      continue
+    }
+
+    if (canonicalEqual(baseVal, localVal)) continue
+
+    if (isPlainObject(baseVal) && isPlainObject(localVal)) {
+      collectDiffOps(baseVal, localVal, [...prefix, key], out)
+    } else {
+      out.push({ path: [...prefix, key], type: 'set', baseValue: baseVal, localValue: localVal })
+    }
+  }
+}
+
+function getAtPath(obj: Record<string, unknown>, path: string[]): { exists: boolean; value: unknown } {
+  let cursor: unknown = obj
+  for (let i = 0; i < path.length; i++) {
+    if (!isPlainObject(cursor) || !Object.prototype.hasOwnProperty.call(cursor, path[i])) {
+      return { exists: false, value: undefined }
+    }
+    cursor = cursor[path[i]]
+  }
+  return { exists: true, value: cursor }
+}
+
+function setAtPath(obj: Record<string, unknown>, path: string[], value: unknown): void {
+  let cursor: Record<string, unknown> = obj
+  for (let i = 0; i < path.length - 1; i++) {
+    const seg = path[i]
+    if (!isPlainObject(cursor[seg])) {
+      cursor[seg] = {}
+    }
+    cursor = cursor[seg] as Record<string, unknown>
+  }
+  cursor[path[path.length - 1]] = cloneJson(value)
+}
+
+function deleteAtPath(obj: Record<string, unknown>, path: string[]): void {
+  let cursor: Record<string, unknown> = obj
+  for (let i = 0; i < path.length - 1; i++) {
+    const seg = path[i]
+    if (!isPlainObject(cursor[seg])) return
+    cursor = cursor[seg] as Record<string, unknown>
+  }
+  delete cursor[path[path.length - 1]]
+}
+
+function applyThreeWayMerge(
+  remote: AppConfig,
+  diffOps: ConfigDiffOp[],
+): { merged: AppConfig; conflicts: string[] } {
+  const merged = cloneJson(remote) as unknown as Record<string, unknown>
+  const conflicts: string[] = []
+
+  for (let i = 0; i < diffOps.length; i++) {
+    const op = diffOps[i]
+    const remoteEntry = getAtPath(merged, op.path)
+    const remoteVal = remoteEntry.exists ? remoteEntry.value : undefined
+
+    if (op.type === 'delete') {
+      if (!remoteEntry.exists || remoteVal === undefined) {
+        // Both sides deleted -> converged
+        continue
+      }
+      if (canonicalEqual(remoteVal, op.baseValue)) {
+        deleteAtPath(merged, op.path)
+      } else {
+        conflicts.push(op.path.join('.'))
+      }
+    } else {
+      if (canonicalEqual(remoteVal, op.localValue)) {
+        // Both sides converged to the same value
+        continue
+      }
+      if (canonicalEqual(remoteVal, op.baseValue)) {
+        setAtPath(merged, op.path, op.localValue)
+      } else {
+        conflicts.push(op.path.join('.'))
+      }
+    }
+  }
+
+  return { merged: merged as unknown as AppConfig, conflicts }
+}
 
 function applyLocalCachedPaths(config: AppConfig): void {
   try {
@@ -540,10 +725,21 @@ function isRevisionConflict(err: unknown): boolean {
   return false
 }
 
-async function executeSaveConfigWithRetry(config: AppConfig): Promise<AppConfig> {
-  saveLocalCachedPaths(config)
-  // Snapshot config payload at execution time so caller mutations during retry don't corrupt JSON
-  const payloadConfig = JSON.parse(JSON.stringify(config)) as AppConfig
+async function executeSaveConfigWithRetry(
+  targetSnapshot: AppConfig,
+  enqueueBase: AppConfig | null,
+  enqueueDiffOps: ConfigDiffOp[] | null,
+): Promise<AppConfig> {
+  saveLocalCachedPaths(targetSnapshot)
+
+  // If a prior queued save already updated lastKnownConfig since enqueue, compose disjoint local ops cleanly
+  let payloadConfig: AppConfig = cloneJson(targetSnapshot)
+  if (enqueueDiffOps && lastKnownConfig && enqueueBase && !canonicalEqual(lastKnownConfig, enqueueBase)) {
+    const composed = applyThreeWayMerge(lastKnownConfig, enqueueDiffOps)
+    if (composed.conflicts.length === 0) {
+      payloadConfig = composed.merged
+    }
+  }
 
   for (let attempt = 0; attempt <= MAX_CONFIG_CONFLICT_RETRIES; attempt++) {
     try {
@@ -554,11 +750,40 @@ async function executeSaveConfigWithRetry(config: AppConfig): Promise<AppConfig>
       configRevision = response.revision
       response.config.systemConfigEditable = response.systemConfigEditable
       applyLocalCachedPaths(response.config)
+      lastKnownConfig = cloneJson(response.config)
       return response.config
     } catch (err: unknown) {
       if (isRevisionConflict(err) && attempt < MAX_CONFIG_CONFLICT_RETRIES) {
         const latest = await request<ConfigApiResponse>('/api/config')
         configRevision = latest.revision
+        latest.config.systemConfigEditable = latest.systemConfigEditable
+        applyLocalCachedPaths(latest.config)
+        lastKnownConfig = cloneJson(latest.config)
+
+        if (!enqueueDiffOps) {
+          throw new ApiError('配置已被其他会话修改，且缺少本地变更基线，请刷新后重试', {
+            status: 409,
+            code: 'revision_conflict',
+          })
+        }
+
+        if (enqueueDiffOps.length === 0) {
+          return latest.config
+        }
+
+        const { merged, conflicts } = applyThreeWayMerge(latest.config, enqueueDiffOps)
+        if (conflicts.length > 0) {
+          throw new ApiError(
+            `配置存在并发冲突（冲突字段: ${conflicts.join(', ')}），请刷新页面后重试`,
+            {
+              status: 409,
+              code: 'revision_conflict',
+              details: { conflicts },
+            },
+          )
+        }
+
+        payloadConfig = merged
         await sleep(80 + Math.floor(Math.random() * 80))
         continue
       }
@@ -566,7 +791,7 @@ async function executeSaveConfigWithRetry(config: AppConfig): Promise<AppConfig>
     }
   }
 
-  throw new ApiError('配置保存冲突，请重试', { status: 409, code: 'revision_conflict' })
+  throw new ApiError('配置保存冲突，请刷新后重试', { status: 409, code: 'revision_conflict' })
 }
 
 function getSubmitter(payload?: Record<string, unknown>): string {
@@ -671,13 +896,39 @@ export const webApi = {
     configRevision = response.revision
     response.config.systemConfigEditable = response.systemConfigEditable
     applyLocalCachedPaths(response.config)
+    lastKnownConfig = cloneJson(response.config)
+    if (pendingSaveCount === 0) {
+      latestEnqueuedTarget = null
+    }
     return response.config
   },
 
   saveConfig: (config: AppConfig): Promise<AppConfig> => {
+    const targetSnapshot = cloneJson(config)
+    const effectiveBase = pendingSaveCount > 0 && latestEnqueuedTarget ? latestEnqueuedTarget : lastKnownConfig
+    const enqueueBase = effectiveBase ? cloneJson(effectiveBase) : null
+    let enqueueDiffOps: ConfigDiffOp[] | null = null
+    if (enqueueBase) {
+      enqueueDiffOps = []
+      collectDiffOps(
+        enqueueBase as unknown as Record<string, unknown>,
+        targetSnapshot as unknown as Record<string, unknown>,
+        [],
+        enqueueDiffOps,
+      )
+    }
+    latestEnqueuedTarget = cloneJson(targetSnapshot)
+    pendingSaveCount++
+
     const run = saveConfigChain
       .catch(() => undefined)
-      .then(() => executeSaveConfigWithRetry(config))
+      .then(() => executeSaveConfigWithRetry(targetSnapshot, enqueueBase, enqueueDiffOps))
+      .finally(() => {
+        pendingSaveCount = Math.max(0, pendingSaveCount - 1)
+        if (pendingSaveCount === 0) {
+          latestEnqueuedTarget = null
+        }
+      })
     saveConfigChain = run
     return run
   },

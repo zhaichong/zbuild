@@ -366,6 +366,10 @@ async def handle_open_pdm_create_document(request: web.Request) -> web.Response:
             fields.get("productCategory") or fields.get("product_category") or DEFAULT_PDM_PRODUCT_CATEGORY
         ).strip()
         change_type = str(fields.get("changeType") or fields.get("change_type") or DEFAULT_PDM_CHANGE_TYPE).strip()
+        allow_duplicate_doc = _parse_bool(
+            fields.get("allowDuplicateDoc") if "allowDuplicateDoc" in fields else fields.get("allow_duplicate_doc"),
+            False,
+        )
         filename, file_bytes = uploaded_file
 
         def _run():
@@ -373,6 +377,21 @@ async def handle_open_pdm_create_document(request: web.Request) -> web.Response:
                 tmp_path = Path(tmp_dir) / filename
                 tmp_path.write_bytes(file_bytes)
                 client = WindchillPDMClient(base_url, username, password)
+                resolved_doc_name = (doc_name or tmp_path.stem).strip()
+                if not allow_duplicate_doc:
+                    existing_items = client.list_folder_items(container_oid, folder_oid)
+                    dup_doc = next(
+                        (
+                            item for item in existing_items
+                            if not item.get("is_folder")
+                            and str(item.get("name") or "").strip() == resolved_doc_name
+                        ),
+                        None,
+                    )
+                    if dup_doc:
+                        raise PdmError(
+                            f"目标文件夹中已存在同名文档 [{resolved_doc_name}]，已阻止重复上传（如需强制上传请传 allowDuplicateDoc=true）"
+                        )
                 doc_res = client.create_test_order_document(
                     container_oid,
                     folder_oid,
@@ -690,6 +709,7 @@ def build_openapi_spec(server_origin: str) -> Dict[str, Any]:
                                         "testStage": {"type": "string", "default": DEFAULT_PDM_TEST_STAGE},
                                         "productCategory": {"type": "string", "default": DEFAULT_PDM_PRODUCT_CATEGORY},
                                         "changeType": {"type": "string", "default": DEFAULT_PDM_CHANGE_TYPE},
+                                        "allowDuplicateDoc": {"type": "boolean", "default": False, "description": "默认 false：目标文件夹已有同名文档时阻止上传"},
                                     },
                                 }
                             },
@@ -708,6 +728,7 @@ def build_openapi_spec(server_origin: str) -> Dict[str, Any]:
                                         "testStage": {"type": "string", "default": DEFAULT_PDM_TEST_STAGE},
                                         "productCategory": {"type": "string", "default": DEFAULT_PDM_PRODUCT_CATEGORY},
                                         "changeType": {"type": "string", "default": DEFAULT_PDM_CHANGE_TYPE},
+                                        "allowDuplicateDoc": {"type": "boolean", "default": False, "description": "默认 false：目标文件夹已有同名文档时阻止上传"},
                                     },
                                 }
                             },
@@ -732,6 +753,10 @@ def build_openapi_spec(server_origin: str) -> Dict[str, Any]:
                                         "password": {"type": "string"},
                                         "orderNo": {"type": "string", "example": "2026-2417"},
                                         "hospitalName": {"type": "string", "example": "宣城市中心医院"},
+                                        "folderName": {"type": "string", "description": "可选：自定义订单文件夹名"},
+                                        "docName": {"type": "string", "description": "可选：自定义文档名称"},
+                                        "targetFolderOid": {"type": "string", "description": "可选：从 /preflight 获取的已有订单文件夹 OID，用于显式复用"},
+                                        "allowDuplicateDoc": {"type": "boolean", "default": False, "description": "默认 false：目标文件夹已有同名文档时阻止上传"},
                                         "orderNotes": {"type": "string", "description": "不传 file 时自动写入提测单 B12 更改内容"},
                                         "folderUrl": {"type": "string", "default": DEFAULT_PDM_FOLDER_URL},
                                         "testStage": {"type": "string", "default": DEFAULT_PDM_TEST_STAGE},
@@ -749,6 +774,10 @@ def build_openapi_spec(server_origin: str) -> Dict[str, Any]:
                                         "password": {"type": "string"},
                                         "orderNo": {"type": "string", "example": "2026-2417"},
                                         "hospitalName": {"type": "string", "example": "宣城市中心医院"},
+                                        "folderName": {"type": "string", "description": "可选：自定义订单文件夹名"},
+                                        "docName": {"type": "string", "description": "可选：自定义文档名称"},
+                                        "targetFolderOid": {"type": "string", "description": "可选：从 /preflight 获取的已有订单文件夹 OID，用于显式复用"},
+                                        "allowDuplicateDoc": {"type": "boolean", "default": False, "description": "默认 false：目标文件夹已有同名文档时阻止上传"},
                                         "orderNotes": {"type": "string", "example": "1、看板首页模版修改"},
                                         "fileBase64": {"type": "string", "description": "可选：自定义文件的 Base64"},
                                         "fileName": {"type": "string", "description": "配合 fileBase64 使用"},
@@ -816,8 +845,17 @@ async def handle_open_pdm_docs(request: web.Request) -> web.Response:
     </div>
 
     <div class="card">
+      <h2><span class="badge post">POST</span> <code>/api/open/pdm/preflight</code> 只读预检（强烈建议提交前调用）</h2>
+      <p class="muted"><strong>100% 只读</strong>（不建目录、不传文件）：校验账号、检查同订单号已有文件夹（兼容带 <code>-</code> / 空格变体）、列出目标目录内已有文档与重名风险，并在线核对文档类型与业务下拉框选项。由于 PDM 文件上传后无法删除，建议自动化脚本先调 <code>/preflight</code> 确认 <code>canSubmit=true</code> 再调用 <code>/submit-order</code>。</p>
+      <pre><code>curl -X POST "{origin}/api/open/pdm/preflight" \\
+  -u "你的PDM账号:你的PDM密码" \\
+  -H "Content-Type: application/json" \\
+  -d '{{"orderNo":"2026-2417","hospitalName":"宣城市中心医院"}}'</code></pre>
+    </div>
+
+    <div class="card">
       <h2><span class="badge post">POST</span> <code>/api/open/pdm/submit-order</code> 一站式提交提测单（推荐）</h2>
-      <p class="muted">自动在目标目录（默认「2026年提测单」，可通过 <code>folderUrl</code> 覆盖）下查找或新建「<code>订单号+医院名称</code>」文件夹，并上传提测单文档。支持 3 种模式：① multipart 上传文件；② JSON 传 <code>fileBase64</code>；③ 不传文件，仅传 <code>orderNo + hospitalName + orderNotes</code> 自动按标准模板生成 Excel 并提交。</p>
+      <p class="muted">自动在目标目录（默认「2026年提测单」，可通过 <code>folderUrl</code> 覆盖）下查找或新建订单文件夹，并上传提测单文档。内置防重保护：目标文件夹已存在同名文档时默认返回 400 拦截（确需强传请传 <code>allowDuplicateDoc=true</code>）；若同订单号存在多个候选文件夹，请先调 <code>/preflight</code> 后传 <code>targetFolderOid</code> 指定复用。支持 3 种模式：① multipart 上传文件；② JSON 传 <code>fileBase64</code>；③ 不传文件，仅传 <code>orderNo + hospitalName + orderNotes</code> 自动按标准模板生成 Excel 并提交。</p>
       <pre><code># 方式 1：multipart 上传本地 Excel 提测单
 curl -X POST "{origin}/api/open/pdm/submit-order" \\
   -u "你的PDM账号:你的PDM密码" \\

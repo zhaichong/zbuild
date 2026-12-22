@@ -44,6 +44,7 @@ class TestPdmOpenApi(unittest.IsolatedAsyncioTestCase):
         async with self.client.get(f"{self.base_url}/api/open/pdm/docs") as resp:
             self.assertEqual(resp.status, 200)
             html = await resp.text()
+            self.assertIn("/api/open/pdm/preflight", html)
             self.assertIn("/api/open/pdm/submit-order", html)
             self.assertNotIn("zbuild_profile", resp.cookies)
 
@@ -51,9 +52,15 @@ class TestPdmOpenApi(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status, 200)
             spec = await resp.json()
             self.assertEqual(spec["openapi"], "3.0.3")
+            self.assertIn("/api/open/pdm/preflight", spec["paths"])
             self.assertIn("/api/open/pdm/submit-order", spec["paths"])
             self.assertIn("/api/open/pdm/folders", spec["paths"])
             self.assertIn("/api/open/pdm/documents", spec["paths"])
+            submit_props = spec["paths"]["/api/open/pdm/submit-order"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            self.assertIn("targetFolderOid", submit_props)
+            self.assertIn("allowDuplicateDoc", submit_props)
+            doc_props = spec["paths"]["/api/open/pdm/documents"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            self.assertIn("allowDuplicateDoc", doc_props)
 
     async def test_open_pdm_cors_allowed_without_weakening_internal_routes(self):
         headers = {"Origin": "http://other-internal-app.local"}
@@ -124,6 +131,7 @@ class TestPdmOpenApi(unittest.IsolatedAsyncioTestCase):
     async def test_create_folder_and_upload_document_base64(self):
         mock_client = MagicMock()
         mock_client.find_subfolder.return_value = None
+        mock_client.list_folder_items.return_value = []
         mock_client.create_folder.return_value = "OR:wt.folder.SubFolder:777"
         mock_client.create_test_order_document.return_value = {
             "success": True,
@@ -159,6 +167,41 @@ class TestPdmOpenApi(unittest.IsolatedAsyncioTestCase):
                 data = await resp.json()
                 self.assertTrue(data["success"])
                 self.assertEqual(data["docOid"], "OR:wt.doc.WTDocument:888")
+
+            # Duplicate document blocked by default
+            mock_client.list_folder_items.return_value = [
+                {"oid": "OR:wt.doc.WTDocument:888", "name": "custom-test-order", "is_folder": False}
+            ]
+            async with self.client.post(
+                f"{self.base_url}/api/open/pdm/documents",
+                json={
+                    "fileName": "custom-test-order.xlsx",
+                    "fileBase64": base64.b64encode(b"PK\x03\x04xlsx").decode("ascii"),
+                    "containerOid": "OR:wt.pdmlink.PDMLinkProduct:40252576",
+                    "folderOid": "OR:wt.folder.SubFolder:777",
+                },
+                headers=self._basic_headers(),
+            ) as resp:
+                self.assertEqual(resp.status, 400)
+                data = await resp.json()
+                self.assertFalse(data["success"])
+                self.assertIn("已存在同名文档", data["message"])
+
+            # Allowed when allowDuplicateDoc=True
+            async with self.client.post(
+                f"{self.base_url}/api/open/pdm/documents",
+                json={
+                    "fileName": "custom-test-order.xlsx",
+                    "fileBase64": base64.b64encode(b"PK\x03\x04xlsx").decode("ascii"),
+                    "containerOid": "OR:wt.pdmlink.PDMLinkProduct:40252576",
+                    "folderOid": "OR:wt.folder.SubFolder:777",
+                    "allowDuplicateDoc": True,
+                },
+                headers=self._basic_headers(),
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                data = await resp.json()
+                self.assertTrue(data["success"])
 
     async def test_submit_order_multipart_and_auto_generated_excel(self):
         captured = []

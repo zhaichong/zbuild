@@ -8,6 +8,7 @@ deletes matching top-level directories to prevent stale files.
 
 import logging
 import posixpath
+import shutil
 import tarfile
 import time
 from pathlib import Path
@@ -217,23 +218,26 @@ class ServerUploader(BaseUploader):
                 timeout=20,
             )
 
-            # Step 1: Upload to temp path via SFTP
+            # Step 1: Upload to temp path via pipelined SFTP (or sftp.put fallback)
             sftp = client.open_sftp()
             try:
                 _mkdir_p_sftp(sftp, remote_path)
                 log_fn(f"正在上传临时包到服务器: {remote_tmp} ({file_size / 1024 / 1024:.2f} MB)")
-                sftp.put(str(artifact), remote_tmp)
+                if hasattr(sftp, "open"):
+                    with artifact.open("rb") as local_f, sftp.open(remote_tmp, "wb", bufsize=1024 * 1024) as remote_f:
+                        if hasattr(remote_f, "set_pipelined"):
+                            remote_f.set_pipelined(True)
+                        shutil.copyfileobj(local_f, remote_f, length=1024 * 1024)
+                else:
+                    sftp.put(str(artifact), remote_tmp)
             finally:
                 sftp.close()
 
-            # Step 2: Extract on the server
+            # Step 2 + 3: Extract on the server and always clean up temp archive in one RTT
             log_fn(f"正在服务器上解压产物到: {remote_path}")
             extract_cmd = build_extract_command(project_name, remote_tmp, remote_path)
-            _run_ssh(client, extract_cmd)
-
-            # Step 3: Clean up temp file
-            log_fn("正在清理服务器临时包...")
-            _run_ssh(client, f"rm -f {quoted_tmp}")
+            combined_cmd = f"({extract_cmd}); _rc=$?; rm -f {quoted_tmp}; exit $_rc"
+            _run_ssh(client, combined_cmd)
 
             duration = time.time() - start_time
             log_fn(f"服务器上传解压完成 (耗时 {duration:.1f}s)")

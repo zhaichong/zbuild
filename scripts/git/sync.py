@@ -71,31 +71,52 @@ def sync_micro_frontend_siblings(
     project_path: Union[Path, str],
     target_branch: str = "",
     on_line: Optional[callable] = None,
+    *,
+    build_command: str = "",
+    isolated_workspace: bool = False,
 ) -> None:
     """Detect and synchronize sibling micro-frontend repositories (e.g. yarward-micro-menu, yarward-nova-ai).
 
-    When packaging a parent project (like yarward-web-frontend), legacy scripts (e.g. deploy-micro.sh)
-    switch directory to `../yarward-micro-menu` and `../yarward-nova-ai` to build sub-bundles.
-    This function ensures those sibling repos are fetched and updated to the latest commits
-    matching the target branch (or their active branch) before the build begins.
+    Only executes when building the micro-frontend host (``yarward-web-frontend``) in a
+    micro-frontend context (``deploy-micro.sh`` or branch >= 3.4.4) and NOT already
+    managed by an isolated workspace (where WorkspaceManager already checked out exact
+    detached sibling worktrees).
     """
+    if isolated_workspace:
+        return
+
     project = Path(project_path).resolve()
+    from git.build_cmd import is_micro_frontend_context, is_web_frontend_project
+
+    if not is_web_frontend_project(project.name):
+        return
+    if not is_micro_frontend_context(build_command=build_command, branch=target_branch):
+        return
+
     parent_dir = project.parent
     if not parent_dir.is_dir():
         return
 
-    for sibling_name in MICRO_FRONTEND_SIBLINGS:
-        sibling_dir = parent_dir / sibling_name
-        if not (sibling_dir / ".git").exists():
-            continue
+    targets = [
+        (sibling_name, parent_dir / sibling_name)
+        for sibling_name in MICRO_FRONTEND_SIBLINGS
+        if (parent_dir / sibling_name / ".git").exists()
+    ]
+    if not targets:
+        return
 
+    def _sync_one(sibling_name: str, sibling_dir: Path) -> None:
+        # Skip detached worktrees (e.g. managed by WorkspaceManager)
         git = safe_git(sibling_dir)
+        head_ref = run_process(git + ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
+        if head_ref.returncode == 0 and head_ref.stdout.strip() == "HEAD":
+            return
+
         if on_line:
             on_line(f"🔄 正在同步微前端依赖工程最新代码: {sibling_name} ...")
         logger.info("Synchronizing sibling micro-frontend repo: %s (target_branch=%s)", sibling_dir, target_branch)
 
         try:
-            # 1. Stash any uncommitted modifications in sibling repo
             stashed = False
             status_r = run_process(git + ["status", "--porcelain"], timeout=10)
             if status_r.returncode == 0 and status_r.stdout.strip():
@@ -103,10 +124,14 @@ def sync_micro_frontend_siblings(
                 if stash_r.returncode == 0 and "No local changes" not in stash_r.stdout:
                     stashed = True
 
-            # 2. Fetch remote updates
-            run_process(git + ["fetch", "--prune", "origin"], timeout=60)
+            # Fetch only the target branch if specified, else default fetch
+            if target_branch:
+                fetch_r = run_process(git + ["fetch", "--prune", "origin", target_branch], timeout=60)
+                if fetch_r.returncode != 0:
+                    run_process(git + ["fetch", "--prune", "origin"], timeout=60)
+            else:
+                run_process(git + ["fetch", "--prune", "origin"], timeout=60)
 
-            # 3. Check if target branch exists on origin (e.g. 3.4.4_医院)
             branch_to_use = ""
             if target_branch:
                 chk = run_process(git + ["rev-parse", "--verify", f"origin/{target_branch}"], timeout=10)
@@ -114,18 +139,15 @@ def sync_micro_frontend_siblings(
                     branch_to_use = target_branch
 
             if branch_to_use:
-                # Switch and pull target branch
                 run_process(git + ["checkout", branch_to_use], timeout=30)
-                pull_r = run_process(git + ["pull", "--rebase"], timeout=60)
+                run_process(git + ["pull", "--rebase"], timeout=60)
                 if on_line:
                     on_line(f"✔ 微前端工程 {sibling_name} 已对齐最新分支 {branch_to_use}")
             else:
-                # Pull current active branch
-                pull_r = run_process(git + ["pull", "--rebase"], timeout=60)
+                run_process(git + ["pull", "--rebase"], timeout=60)
                 if on_line:
                     on_line(f"✔ 微前端工程 {sibling_name} 已更新至最新代码")
 
-            # 4. Restore stash if needed
             if stashed:
                 run_process(git + ["stash", "pop"], timeout=30)
 
@@ -134,6 +156,15 @@ def sync_micro_frontend_siblings(
             if on_line:
                 on_line(f"⚠️ 微前端工程 {sibling_name} 自动同步跳过: {exc}")
 
+    if len(targets) == 1:
+        _sync_one(*targets[0])
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            list(pool.map(lambda pair: _sync_one(*pair), targets))
+
+
+def latest_commit_info(project_path: Union[Path, str]) -> Dict[str, str]:
     """Return info about the latest commit.
 
     Returns dict with keys: sha, author, date, message.

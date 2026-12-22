@@ -129,6 +129,7 @@ def build_project(
     parent_branch: str = "",
     artifact_paths: Union[List[str], Optional[str]] = None,
     on_line: Optional[callable] = None,
+    isolated_workspace: bool = False,
 ) -> Tuple[subprocess.CompletedProcess, Optional[Path]]:
     """Run the configured build command/script in the project directory.
 
@@ -175,17 +176,21 @@ def build_project(
     pre_snapshot = artifact_snapshot(project, candidate_paths=artifact_paths)
     build_start = time.time()
 
-    # Auto-synchronize sibling micro-frontend projects before build execution
-    # when running a micro-frontend deploy script (e.g. deploy-micro.sh) or on 3.4.4+
-    from git.sync import sync_micro_frontend_siblings
-    try:
-        sync_micro_frontend_siblings(
-            project,
-            target_branch=target_branch,
-            on_line=on_line,
-        )
-    except Exception as exc:
-        logger.warning("Sibling micro-frontend auto-sync before build skipped for %s: %s", project, exc)
+    # Auto-synchronize sibling micro-frontend projects ONLY when running a non-isolated
+    # micro-frontend host build (deploy-micro.sh or branch >= 3.4.4). Isolated workspaces
+    # already checked out exact detached sibling worktrees in WorkspaceManager.
+    if not isolated_workspace:
+        from git.sync import sync_micro_frontend_siblings
+        try:
+            sync_micro_frontend_siblings(
+                project,
+                target_branch=target_branch,
+                on_line=on_line,
+                build_command=build_command,
+                isolated_workspace=isolated_workspace,
+            )
+        except Exception as exc:
+            logger.warning("Sibling micro-frontend auto-sync before build skipped for %s: %s", project, exc)
 
     logger.info("Running build command '%s' in %s", " ".join(run_cmd), project)
 
@@ -341,7 +346,7 @@ def artifact_snapshot(
     for tarball in tarballs:
         h = hashlib.sha256()
         with open(tarball, "rb") as f:
-            for chunk in iter(lambda: f.read(8192), b""):
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 h.update(chunk)
         rel_key = str(tarball.relative_to(project)) if tarball.is_relative_to(project) else tarball.name
         snapshot[rel_key] = h.hexdigest()
@@ -361,7 +366,7 @@ def latest_changed_artifact(
     for tb in tarballs:
         h = hashlib.sha256()
         with open(tb, "rb") as f:
-            for chunk in iter(lambda: f.read(8192), b""):
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 h.update(chunk)
         current_hash = h.hexdigest()
         rel_key = str(tb.relative_to(project)) if tb.is_relative_to(project) else tb.name

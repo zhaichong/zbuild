@@ -82,7 +82,7 @@ def compute_deps_slot_key(project_path: Union[Path, str]) -> str:
 def dependency_install_command(project_path: Union[Path, str], version: str = "14") -> List[str]:
     """Return the command to install dependencies for the project."""
     project = Path(project_path)
-    pm = package_manager_executable(project)
+    pm = package_manager_executable(project, version=version)
     # Prefer offline cache for npm/pnpm/yarn to avoid redownloading known tarballs
     if pm == "npm" or pm.endswith("npm") or pm.endswith("npm.cmd"):
         cmd = [pm, "install", "--prefer-offline", "--no-audit", "--no-fund", "--progress=false"]

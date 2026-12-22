@@ -61,10 +61,42 @@ def _resolve_build_command(project_path: Path, raw_build_cmd: str) -> str:
 # Discovery
 # ---------------------------------------------------------------------------
 
+def _build_project_info(project_dir: Path, defaults: Dict[str, dict]) -> ProjectInfo:
+    """Inspect a single Git directory and return its ``ProjectInfo``."""
+    name = project_dir.name
+    current_branch = read_current_branch(project_dir)
+    all_branches = read_branches(project_dir)
+    proj_default = defaults.get(name, {})
+    default_svn_leaf = proj_default.get("defaultSvnLeaf") or proj_default.get("default_svn_leaf", name)
+    svn_root = proj_default.get("svnRoot") or proj_default.get("svn_root", "")
+    server_upload_path = (
+        proj_default.get("serverUploadPath")
+        or proj_default.get("server_upload_path")
+        or DEFAULT_SERVER_UPLOAD_PATHS.get(name, "")
+    )
+    raw_build_command = (
+        proj_default.get("buildCommand")
+        or proj_default.get("build_command")
+        or DEFAULT_BUILD_COMMANDS.get(name, DEFAULT_BUILD_COMMAND)
+    )
+    build_command = _resolve_build_command(project_dir, raw_build_command)
+
+    return ProjectInfo(
+        name=name,
+        path=project_dir,
+        current_branch=current_branch,
+        branches=all_branches,
+        default_svn_leaf=default_svn_leaf,
+        svn_root=svn_root,
+        server_upload_path=server_upload_path,
+        build_command=build_command,
+    )
+
+
 def discover_projects(
     search_dirs: Optional[List[str]] = None,
 ) -> List[ProjectInfo]:
-    """Discover Git projects in the given directories.
+    """Discover Git projects in the given directories in parallel.
 
     Parameters
     ----------
@@ -75,7 +107,7 @@ def discover_projects(
         return []
 
     defaults = _load_project_defaults()
-    projects: List[ProjectInfo] = []
+    candidates: List[Path] = []
 
     for search_dir in search_dirs:
         base = Path(search_dir)
@@ -85,58 +117,31 @@ def discover_projects(
 
         # If search_dir itself is a Git repository, discover it directly
         if (base / ".git").exists():
-            name = base.name
-            current_branch = read_current_branch(base)
-            all_branches = read_branches(base)
-            proj_default = defaults.get(name, {})
-            default_svn_leaf = proj_default.get("defaultSvnLeaf") or proj_default.get("default_svn_leaf", name)
-            svn_root = proj_default.get("svnRoot") or proj_default.get("svn_root", "")
-            server_upload_path = proj_default.get("serverUploadPath") or proj_default.get("server_upload_path") or DEFAULT_SERVER_UPLOAD_PATHS.get(name, "")
-            raw_build_command = proj_default.get("buildCommand") or proj_default.get("build_command") or DEFAULT_BUILD_COMMANDS.get(name, DEFAULT_BUILD_COMMAND)
-            build_command = _resolve_build_command(base, raw_build_command)
-
-            projects.append(ProjectInfo(
-                name=name,
-                path=base,
-                current_branch=current_branch,
-                branches=all_branches,
-                default_svn_leaf=default_svn_leaf,
-                svn_root=svn_root,
-                server_upload_path=server_upload_path,
-                build_command=build_command,
-            ))
-            logger.debug("Discovered root project: %s at %s (branch=%s)", name, base, current_branch)
+            candidates.append(base)
 
         # Also scan subdirectories for mono-repo / sub-project packages
         for child in sorted(base.iterdir()):
             if not child.is_dir() or child.name == ".git":
                 continue
-            git_dir = child / ".git"
-            if not git_dir.exists():
-                continue
+            if (child / ".git").exists():
+                candidates.append(child)
 
-            name = child.name
-            current_branch = read_current_branch(child)
-            all_branches = read_branches(child)
-            proj_default = defaults.get(name, {})
-            default_svn_leaf = proj_default.get("defaultSvnLeaf") or proj_default.get("default_svn_leaf", name)
-            svn_root = proj_default.get("svnRoot") or proj_default.get("svn_root", "")
-            server_upload_path = proj_default.get("serverUploadPath") or proj_default.get("server_upload_path") or DEFAULT_SERVER_UPLOAD_PATHS.get(name, "")
-            raw_build_command = proj_default.get("buildCommand") or proj_default.get("build_command") or DEFAULT_BUILD_COMMANDS.get(name, DEFAULT_BUILD_COMMAND)
-            build_command = _resolve_build_command(child, raw_build_command)
+    if not candidates:
+        return []
 
-            projects.append(ProjectInfo(
-                name=name,
-                path=child,
-                current_branch=current_branch,
-                branches=all_branches,
-                default_svn_leaf=default_svn_leaf,
-                svn_root=svn_root,
-                server_upload_path=server_upload_path,
-                build_command=build_command,
-            ))
-            logger.debug("Discovered project: %s at %s (branch=%s)", name, child, current_branch)
+    if len(candidates) == 1:
+        info = _build_project_info(candidates[0], defaults)
+        logger.debug("Discovered project: %s at %s (branch=%s)", info.name, info.path, info.current_branch)
+        return [info]
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    max_workers = min(8, len(candidates))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        projects = list(pool.map(lambda p: _build_project_info(p, defaults), candidates))
+
+    for info in projects:
+        logger.debug("Discovered project: %s at %s (branch=%s)", info.name, info.path, info.current_branch)
     return projects
 
 

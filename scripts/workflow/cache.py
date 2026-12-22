@@ -9,7 +9,9 @@ to skip redundant rebuilds.
 import hashlib
 import json
 import logging
+import os
 import shutil
+import time
 from pathlib import Path
 from typing import Optional, Union
 
@@ -150,6 +152,10 @@ class BuildCache:
                 continue
             found = self._find_archive(artifact_dir)
             if found:
+                try:
+                    (artifact_dir / ".last_accessed").write_text(str(int(time.time())), encoding="utf-8")
+                except OSError:
+                    pass
                 logger.info("Cache hit for %s", input_hash[:12])
                 return found
 
@@ -166,7 +172,7 @@ class BuildCache:
         return found[0]
 
     def store_artifact(self, input_hash: str, artifact_path: Path) -> Path:
-        """Store an artifact in the cache.
+        """Store an artifact in the cache using an instant hardlink when possible.
 
         Returns the path to the cached copy.
         """
@@ -175,19 +181,58 @@ class BuildCache:
 
         dest = artifact_dir / artifact_path.name
         if not dest.exists():
-            shutil.copy2(str(artifact_path), str(dest))
+            try:
+                os.link(str(artifact_path), str(dest))
+            except OSError:
+                shutil.copy2(str(artifact_path), str(dest))
             logger.info("Cached artifact: %s -> %s", artifact_path.name, input_hash[:12])
 
-        # Store metadata
+        # Store metadata + access timestamp for LRU eviction
         meta = {
             "input_hash": input_hash,
             "artifact_name": artifact_path.name,
             "size_bytes": artifact_path.stat().st_size,
+            "stored_at": int(time.time()),
         }
         meta_path = artifact_dir / "cache-meta.json"
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        try:
+            (artifact_dir / ".last_accessed").write_text(str(int(time.time())), encoding="utf-8")
+        except OSError:
+            pass
 
         return dest
+
+    def prune(self, max_entries: int = 30, max_bytes: int = 4 * 1024 * 1024 * 1024) -> int:
+        """Evict least-recently-used cache entries when count or total bytes exceed budget."""
+        if not self.cache_dir.is_dir():
+            return 0
+        entries = []
+        total_bytes = 0
+        for entry in self.cache_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            ts = 0.0
+            la = entry / ".last_accessed"
+            if la.is_file():
+                try:
+                    ts = float(la.read_text(encoding="utf-8").strip())
+                except Exception:
+                    ts = entry.stat().st_mtime
+            else:
+                ts = entry.stat().st_mtime
+            size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
+            total_bytes += size
+            entries.append((entry, ts, size))
+
+        entries.sort(key=lambda item: item[1])  # oldest first
+        removed = 0
+        while entries and (len(entries) > max_entries or total_bytes > max_bytes):
+            entry, _ts, size = entries.pop(0)
+            shutil.rmtree(entry, ignore_errors=True)
+            total_bytes -= size
+            removed += 1
+        return removed
 
     def has_cache(self, input_hash: str) -> bool:
         """Return True if a cached artifact exists for this hash."""

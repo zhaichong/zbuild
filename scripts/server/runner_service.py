@@ -1,21 +1,54 @@
 # -*- coding: utf-8 -*-
-"""Task runner service for Web/WebSocket execution with concurrency control."""
+"""Task runner service for Web/WebSocket execution with concurrency control.
+
+Quick commands (detect-tools, discover, refresh-branches, svn-list, history,
+templates, etc.) execute **in-process** on a worker thread via the registered
+``runner.cli`` handlers instead of spawning a fresh Python interpreter per call,
+eliminating the ~5.5s process-startup overhead while keeping full isolation for
+long-running ``stream_run`` pipelines.
+"""
 
 import asyncio
 import json
 import logging
 import os
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Set
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 RUNNER_ENTRY = SCRIPTS_DIR / "electron_runner.py"
 
 MAX_CONCURRENT_RUNS = 2
 QUICK_COMMAND_TIMEOUT = 60
+_DETECT_TOOLS_CACHE_TTL = 30.0
+
+_COMMANDS_LOADED = False
+_COMMANDS_LOCK = threading.Lock()
+_ENV_SETUP_LOCK = threading.Lock()
+
+
+def _ensure_commands_loaded() -> None:
+    global _COMMANDS_LOADED
+    if _COMMANDS_LOADED:
+        return
+    with _COMMANDS_LOCK:
+        if _COMMANDS_LOADED:
+            return
+        # Ensure Node 14 compatibility flag cleanup matching electron_runner.py
+        node_opts = os.environ.get("NODE_OPTIONS", "")
+        if "--openssl-legacy-provider" in node_opts:
+            os.environ["NODE_OPTIONS"] = " ".join(
+                f for f in node_opts.split() if f != "--openssl-legacy-provider"
+            )
+        import runner.commands  # noqa: F401
+        _COMMANDS_LOADED = True
 
 
 def _process_options() -> Dict[str, Any]:
@@ -31,52 +64,63 @@ class TaskRunnerService:
         self.running_count = 0
         self.queue: asyncio.Queue = asyncio.Queue()
         self.subscribers: Set[Any] = set()
+        self._quick_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+    def _run_command_sync(self, command_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        _ensure_commands_loaded()
+        from runner.cli import get_command
+
+        fn = get_command(command_name)
+        if fn is None:
+            return {"success": False, "error": f"Unknown command: {command_name}"}
+
+        safe_payload = payload if isinstance(payload, dict) else {}
+        try:
+            from tools.env_setup import apply_tools_env
+            with _ENV_SETUP_LOCK:
+                apply_tools_env(safe_payload)
+        except Exception:
+            pass
+
+        try:
+            result = fn(safe_payload)
+        except Exception as exc:
+            logger.exception("In-process command %s failed", command_name)
+            return {"success": False, "error": str(exc)}
+
+        if isinstance(result, dict):
+            out = {"type": "result", "success": result.get("success", True)}
+            out.update(result)
+            return out
+        return {"type": "result", "success": True, "data": result}
 
     async def execute_command(self, command_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Execute a quick command and return the final JSON result."""
-        # For non-streaming quick commands, invoke runner directly or via subprocess
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(RUNNER_ENTRY),
-            command_name,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(SCRIPTS_DIR.parent),
-            **_process_options(),
-        )
-        input_data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        """Execute a quick command in-process on a worker thread and return the JSON result."""
+        cache_key = ""
+        if command_name == "detect-tools":
+            try:
+                cache_key = f"{command_name}:{json.dumps(payload or {}, sort_keys=True, ensure_ascii=False)}"
+            except TypeError:
+                cache_key = ""
+            if cache_key:
+                cached = self._quick_cache.get(cache_key)
+                if cached and time.monotonic() < cached[0]:
+                    return dict(cached[1])
+
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(input=input_data), timeout=QUICK_COMMAND_TIMEOUT
+            result = await asyncio.wait_for(
+                asyncio.to_thread(self._run_command_sync, command_name, payload or {}),
+                timeout=QUICK_COMMAND_TIMEOUT,
             )
         except asyncio.TimeoutError:
-            await self._terminate_process_tree(process)
             return {"success": False, "error": "Command timed out"}
 
-        stdout_text = stdout.decode("utf-8", errors="replace")
-        stderr_text = stderr.decode("utf-8", errors="replace")
-
-        # Parse line-delimited JSON events to find the final result
-        last_result = None
-        for line in stdout_text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                evt = json.loads(line)
-                if evt.get("type") == "result":
-                    last_result = evt
-                elif evt.get("type") == "error":
-                    last_result = {"success": False, "error": evt.get("message", "Unknown error")}
-            except json.JSONDecodeError:
-                continue
-
-        if last_result is not None:
-            return last_result
-        if process.returncode != 0:
-            return {"success": False, "error": stderr_text or f"Command exited with code {process.returncode}"}
-        return {"success": True, "output": stdout_text}
+        if cache_key and result.get("success"):
+            self._quick_cache[cache_key] = (
+                time.monotonic() + _DETECT_TOOLS_CACHE_TTL,
+                dict(result),
+            )
+        return result
 
     async def stream_run(
         self,

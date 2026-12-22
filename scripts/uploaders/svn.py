@@ -145,6 +145,20 @@ def _svn_exe(config: Dict[str, Any]) -> str:
     return config.get("svn_exe") or "svn"
 
 
+def find_svnmucc(svn_exe: str = "svn") -> Optional[str]:
+    """Locate ``svnmucc`` adjacent to *svn_exe* (or on PATH when *svn_exe* is resolved)."""
+    if svn_exe and svn_exe != "svn":
+        p = Path(svn_exe)
+        for cand_name in ("svnmucc.exe", "svnmucc"):
+            cand = p.parent / cand_name
+            if cand.is_file():
+                return str(cand)
+    found = shutil.which("svnmucc")
+    if found:
+        return found
+    return None
+
+
 def _as_log_fn(log):
     """Normalize *log* into a callable accepting a single message string."""
     if log is None or callable(log):
@@ -243,12 +257,21 @@ def ensure_svn_path(
     password: str,
     log=None,
 ) -> str:
-    """Ensure the SVN directory path exists, creating each segment if needed.
+    """Ensure the SVN directory path exists, creating missing segments.
 
-    Iterates through segments one by one, checking existence before creating.
-    Returns the final SVN URL.
+    Fast path: checks the deepest target URL first (1 RTT instead of N RTTs when
+    the target directory already exists).
     """
     log = _as_log_fn(log)
+    if not segments:
+        return join_svn_url(root)
+
+    full_url = join_svn_url(root, *segments)
+    if svn_info(svn, full_url, username, password):
+        if log:
+            log(f"SVN目录已存在：{full_url}")
+        return full_url
+
     current: List[str] = []
     for segment in segments:
         current.append(segment)
@@ -265,7 +288,7 @@ def ensure_svn_path(
         )
         if result.returncode != 0:
             raise RuntimeError(result.stderr or result.stdout or f"svn mkdir failed: {url}")
-    return join_svn_url(root, *segments)
+    return full_url
 
 
 def _is_same_project_artifact(old_name: str, new_name: str, project_name: str = "") -> bool:
@@ -307,6 +330,124 @@ def _is_same_project_artifact(old_name: str, new_name: str, project_name: str = 
     return (old_p in target_prefixes) or (bool(old_s) and old_s in target_prefixes)
 
 
+def upload_artifact_svnmucc(
+    artifact_path: Path,
+    svn_url: str,
+    svn_exe: str = "svn",
+    svnmucc_exe: str = "",
+    username: str = "",
+    password: str = "",
+    commit_message: str = "",
+    log=None,
+    project_name: str = "",
+) -> UploadResult:
+    """Zero-checkout atomic SVN upload using ``svnmucc``.
+
+    Avoids downloading existing packages from the hospital order directory:
+    1. ``svn list`` (metadata-only, <0.2s) to find old artifacts for the same project
+       and check whether the upgrade doc already exists.
+    2. Single atomic ``svnmucc`` commit executing ``rm`` (old artifacts) + ``put``
+       (new artifact + optional upgrade doc).
+    """
+    log = _as_log_fn(log)
+    start_time = time.time()
+    mucc = svnmucc_exe or find_svnmucc(svn_exe)
+    if not mucc:
+        return UploadResult(success=False, target_url=svn_url, message="svnmucc not available")
+
+    cfg_dir = tempfile.mkdtemp(prefix="zbuild-svn-cfg-")
+    try:
+        auth = svn_args(username, password, config_dir=cfg_dir)
+        parent_url = svn_url.rsplit("/", 1)[0] if "/" in svn_url else svn_url
+        dest_name = artifact_path.name
+        file_size = artifact_path.stat().st_size
+
+        # 1. List existing remote directory entries (metadata only, zero checkout!)
+        existing_names: List[str] = []
+        list_r = run_process([svn_exe, "list", parent_url, *auth], timeout=30)
+        if list_r.returncode == 0:
+            existing_names = [
+                line.strip().rstrip("/")
+                for line in (list_r.stdout or "").splitlines()
+                if line.strip() and not line.strip().endswith("/")
+            ]
+        else:
+            # Remote folder may not exist yet — let caller fall back or create it
+            err = (list_r.stderr or list_r.stdout or "").strip()
+            return UploadResult(
+                success=False,
+                target_url=svn_url,
+                message=f"svn list failed before svnmucc: {err}",
+                duration_seconds=time.time() - start_time,
+            )
+
+        actions: List[str] = []
+        for old_name in existing_names:
+            if _is_same_project_artifact(old_name, dest_name, project_name):
+                if log:
+                    log(f"发现历史产物，准备原子替换清理: {old_name}")
+                actions.extend(["rm", join_svn_url(parent_url, old_name)])
+
+        # Put the new artifact directly (svnmucc put overwrites if target already exists)
+        actions.extend(["put", str(artifact_path), svn_url])
+
+        # Optionally include upgrade doc if missing on remote
+        if UPGRADE_DOC_PATH.exists():
+            if UPGRADE_DOC_NAME in existing_names:
+                if log:
+                    log(f"升级说明已存在，跳过上传: {UPGRADE_DOC_NAME}")
+            else:
+                actions.extend(["put", str(UPGRADE_DOC_PATH), join_svn_url(parent_url, UPGRADE_DOC_NAME)])
+                if log:
+                    log(f"补充上传升级说明: {UPGRADE_DOC_NAME}")
+
+        commit_msg = commit_message or f"上传构建产物: {dest_name}"
+        if log:
+            log(f"⚡ 正在使用 svnmucc 零检出原子提交 ({file_size / 1024 / 1024:.2f} MB): {dest_name} ...")
+
+        # svnmucc does not accept --trust-server-cert on older versions if combined weirdly,
+        # SlikSvn 1.14 supports standard svn_args (--non-interactive --trust-server-cert-failures ...)
+        cmd = [mucc, "-m", commit_msg, *auth, *actions]
+        r = run_process(cmd, timeout=120)
+        if r.returncode != 0:
+            err_msg = (r.stderr or r.stdout or "").strip()
+            if log:
+                log(f"svnmucc 提交失败: {err_msg}")
+            return UploadResult(
+                success=False,
+                target_url=svn_url,
+                message=f"svnmucc failed: {err_msg}",
+                duration_seconds=time.time() - start_time,
+            )
+
+        commit_out = (r.stdout or "").strip()
+        rev_info = ""
+        for line in commit_out.splitlines():
+            if line.strip():
+                if log:
+                    log(f"SVN: {line.strip()}")
+                if "revision" in line.lower() or "r" in line.lower() or "版本" in line:
+                    rev_info = f" ({line.strip()})"
+
+        return UploadResult(
+            success=True,
+            target_url=svn_url,
+            message=f"⚡ 已通过 svnmucc 原子提交到 SVN: {dest_name}{rev_info}",
+            bytes_uploaded=file_size,
+            duration_seconds=time.time() - start_time,
+        )
+    except Exception as exc:
+        return UploadResult(
+            success=False,
+            target_url=svn_url,
+            message=f"svnmucc error: {exc}",
+            duration_seconds=time.time() - start_time,
+        )
+    finally:
+        if cfg_dir and Path(cfg_dir).exists():
+            shutil.rmtree(cfg_dir, ignore_errors=True)
+
+
 def upload_artifact(
     artifact_path: Path,
     svn_url: str,
@@ -317,13 +458,39 @@ def upload_artifact(
     commit_message: str = "",
     log=None,
     project_name: str = "",
+    use_svnmucc: Optional[bool] = None,
 ) -> UploadResult:
-    """Upload an artifact to SVN by checking out, copying, and committing.
+    """Upload an artifact to SVN.
 
-    Only removes old artifacts with the same project prefix (not all files).
-    Also copies the upgrade documentation if available.
+    Uses zero-checkout atomic ``svnmucc`` automatically when an explicit resolved
+    ``svn_exe`` with a sibling ``svnmucc`` is available (or ``use_svnmucc=True``)
+    and ``skip_commit`` is False; falls back seamlessly to the classic checkout
+    workflow otherwise.
     """
     log = _as_log_fn(log)
+    if not skip_commit and use_svnmucc is not False:
+        should_try_mucc = (use_svnmucc is True) or (
+            svn_exe != "svn" and Path(svn_exe).is_file()
+        )
+        if should_try_mucc:
+            mucc_exe = find_svnmucc(svn_exe)
+            if mucc_exe:
+                mucc_res = upload_artifact_svnmucc(
+                    artifact_path=artifact_path,
+                    svn_url=svn_url,
+                    svn_exe=svn_exe,
+                    svnmucc_exe=mucc_exe,
+                    username=username,
+                    password=password,
+                    commit_message=commit_message,
+                    log=log,
+                    project_name=project_name,
+                )
+                if mucc_res.success:
+                    return mucc_res
+                if log:
+                    log(f"svnmucc 不可用或失败，自动回退到标准 SVN 检出提交: {mucc_res.message}")
+
     start_time = time.time()
     work_dir = None
     # Isolated config-dir: auth material stays out of the user profile; multi-step

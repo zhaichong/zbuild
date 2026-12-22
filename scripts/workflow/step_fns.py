@@ -21,6 +21,54 @@ logger = logging.getLogger(__name__)
 # concurrent SVN commits / SFTP deployments cannot race on the same
 # repository or server target.  Builds stay parallel; only uploads queue up.
 UPLOAD_LOCK = threading.Lock()
+_TOOLS_CACHE_LOCK = threading.Lock()
+_TOOLS_CACHE: dict = {"key": None, "expires": 0.0, "value": None}
+_TOOLS_CACHE_TTL = 60.0
+
+
+def _detect_tools_cached(config: dict) -> dict:
+    """Cache tool detection within the process so multi-project runs avoid repeating 5 subprocesses."""
+    from tools.detect import detect_tools
+
+    key = (
+        str(config.get("git_path") or config.get("gitPath") or ""),
+        str(config.get("bash_path") or config.get("bashPath") or ""),
+        str(config.get("svn_path") or config.get("svnPath") or ""),
+        str(config.get("node_path") or config.get("nodePath") or ""),
+    )
+    now = time.monotonic()
+    with _TOOLS_CACHE_LOCK:
+        if _TOOLS_CACHE["key"] == key and now < _TOOLS_CACHE["expires"] and _TOOLS_CACHE["value"] is not None:
+            return dict(_TOOLS_CACHE["value"])
+    tools = detect_tools(config=config)
+    with _TOOLS_CACHE_LOCK:
+        _TOOLS_CACHE["key"] = key
+        _TOOLS_CACHE["expires"] = time.monotonic() + _TOOLS_CACHE_TTL
+        _TOOLS_CACHE["value"] = dict(tools)
+    return tools
+
+
+def _materialize_cached_artifact(cached_artifact: Path, project_path: Path) -> Path:
+    """Place a CAS-cached artifact inside ``project_path/dist`` via instant hardlink (copy fallback)."""
+    import os
+
+    dist_dir = Path(project_path) / "dist"
+    try:
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        target = dist_dir / cached_artifact.name
+        if target.exists():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        try:
+            os.link(str(cached_artifact), str(target))
+            return target
+        except OSError:
+            shutil.copy2(str(cached_artifact), str(target))
+            return target
+    except OSError:
+        return cached_artifact
 
 
 # ---------------------------------------------------------------------------
@@ -30,9 +78,8 @@ UPLOAD_LOCK = threading.Lock()
 def step_check_tools(ctx: StepContext) -> StepResult:
     """Verify that required tools (git, bash, svn) are available."""
     import os
-    from tools.detect import detect_tools
 
-    tools = detect_tools(config=ctx.config)
+    tools = _detect_tools_cached(ctx.config)
     ctx.tools = tools
 
     missing: List[str] = []
@@ -130,12 +177,19 @@ def step_pull_latest(ctx: StepContext) -> StepResult:
     if not ok:
         return StepResult(success=False, message=f"拉取失败: {message}")
 
-    # Micro-frontend auto-synchronization: sync sibling micro repos (e.g. yarward-micro-menu, yarward-nova-ai)
+    # Micro-frontend auto-synchronization (guarded inside sync_micro_frontend_siblings)
     try:
+        from git.build_cmd import resolve_branch_build_command
+        build_cmd = (
+            ctx.extra.get("build_command")
+            or resolve_branch_build_command(ctx.config, ctx.project_name, ctx.branch)
+        )
         sync_micro_frontend_siblings(
             ctx.project_path,
             target_branch=ctx.branch,
             on_line=lambda line: emit_log(line, project=ctx.project_name),
+            build_command=build_cmd,
+            isolated_workspace=bool(ctx.config.get("isolated_workspace")),
         )
     except Exception as exc:
         logger.warning("Micro-frontend sibling sync skipped for %s: %s", ctx.project_name, exc)
@@ -211,7 +265,13 @@ def step_build(ctx: StepContext) -> StepResult:
         or ctx.config.get("artifact_paths")
         or ["dist"]
     )
-    use_cache = ctx.config.get("use_build_cache", False)
+    isolated = bool(ctx.config.get("isolated_workspace"))
+    if "use_build_cache" in ctx.config:
+        use_cache = bool(ctx.config.get("use_build_cache"))
+    else:
+        # Clean detached isolated workspaces are deterministic and safe for CAS cache by default;
+        # non-isolated local checkouts default to False to avoid masking dirty local edits.
+        use_cache = isolated
 
     input_hash = ""
     cache = None
@@ -224,15 +284,16 @@ def step_build(ctx: StepContext) -> StepResult:
         logger.info("Build input hash for %s: %s (%s)", ctx.project_name, input_hash[:12], hash_summary)
         cached_artifact = cache.get_cached_artifact(input_hash)
         if cached_artifact:
-            ctx.artifact_path = cached_artifact
+            materialized = _materialize_cached_artifact(cached_artifact, ctx.project_path) if isolated else cached_artifact
+            ctx.artifact_path = materialized
             emit_log(
-                f"⚡ 构建产物缓存命中 ({hash_summary})，跳过编译: {cached_artifact.name}",
+                f"⚡ 构建产物缓存命中 ({hash_summary})，跳过编译: {materialized.name}",
                 project=ctx.project_name,
             )
             return StepResult(
                 success=True,
-                message=f"⚡ 缓存命中，跳过编译: {cached_artifact.name}",
-                context_updates={"artifact_path": str(cached_artifact)},
+                message=f"⚡ 缓存命中，跳过编译: {materialized.name}",
+                context_updates={"artifact_path": str(materialized)},
             )
         emit_log(
             f"构建缓存未命中 ({hash_summary})，将重新编译",
@@ -249,6 +310,7 @@ def step_build(ctx: StepContext) -> StepResult:
             target_branch=ctx.branch,
             artifact_paths=artifact_paths,
             on_line=lambda line: emit("log", {"level": "info", "message": line, "project": ctx.project_name}),
+            isolated_workspace=isolated,
         )
         if artifact:
             if use_cache and cache and input_hash and artifact.is_file():

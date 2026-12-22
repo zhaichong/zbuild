@@ -5,10 +5,11 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, IO, List, Optional, Set, Tuple
 
 from server.secrets import (
     DpapiSecretCodec,
@@ -62,7 +63,16 @@ class TaskStore:
         self._db = sqlite3.connect(self.data_dir / "tasks.db", check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.execute("PRAGMA foreign_keys=ON")
+        self._secret_cache: Dict[str, Tuple[str, ...]] = {}
+        self._seq_cache: Dict[str, int] = {}
+        self._known_tasks: Set[str] = set()
+        self._pending_events: List[Tuple[str, int, str, str, str]] = []
+        self._last_flush_ts: float = time.monotonic()
+        self._ndjson_handles: Dict[str, IO[str]] = {}
+        self._event_batch_size: int = 32
+        self._event_flush_interval: float = 0.05
         self._create_schema()
 
     def _create_schema(self) -> None:
@@ -130,9 +140,44 @@ class TaskStore:
                 "ON tasks(profile_id, created_at DESC)"
             )
 
+    def flush_events(self) -> None:
+        """Flush buffered SQLite event inserts and open NDJSON streams."""
+        with self._lock:
+            if self._pending_events:
+                batch = self._pending_events
+                self._pending_events = []
+                with self._db:
+                    self._db.executemany(
+                        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                        batch,
+                    )
+                self._last_flush_ts = time.monotonic()
+            for handle in self._ndjson_handles.values():
+                try:
+                    handle.flush()
+                except OSError:
+                    pass
+
+    def _close_ndjson_handle(self, task_id: str) -> None:
+        handle = self._ndjson_handles.pop(task_id, None)
+        if handle is not None:
+            try:
+                handle.flush()
+                handle.close()
+            except OSError:
+                pass
+
     def close(self) -> None:
         with self._lock:
-            self._db.close()
+            try:
+                self.flush_events()
+            finally:
+                for task_id in list(self._ndjson_handles.keys()):
+                    self._close_ndjson_handle(task_id)
+                self._secret_cache.clear()
+                self._seq_cache.clear()
+                self._known_tasks.clear()
+                self._db.close()
 
     def create_task(
         self, request_id: str, task_type: str, submitter: str, payload: Dict[str, Any],
@@ -168,6 +213,9 @@ class TaskStore:
                         timestamp, timestamp,
                     ),
                 )
+            self._known_tasks.add(task_id)
+            self._seq_cache[task_id] = 0
+            self._secret_cache[task_id] = self._extract_secret_strings(secrets)
             return self.get_task(task_id, detail=False), True
 
     def _task_from_row(self, row: sqlite3.Row, detail: bool) -> Dict[str, Any]:
@@ -213,6 +261,8 @@ class TaskStore:
         self, task_id: str, detail: bool = True, profile_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
+            if detail and self._pending_events:
+                self.flush_events()
             query = "SELECT * FROM tasks WHERE task_id = ?"
             params: List[Any] = [task_id]
             if profile_id is not None:
@@ -234,12 +284,16 @@ class TaskStore:
 
     def clear_execution_secrets(self, task_id: str) -> None:
         """Remove the task-only credential snapshot after it reaches a terminal state."""
-        with self._lock, self._db:
-            self._db.execute(
-                "UPDATE tasks SET secret_ciphertext='' WHERE task_id=? AND status IN "
-                "('success', 'failed', 'cancelled', 'interrupted')",
-                (task_id,),
-            )
+        with self._lock:
+            self.flush_events()
+            self._secret_cache.pop(task_id, None)
+            self._close_ndjson_handle(task_id)
+            with self._db:
+                self._db.execute(
+                    "UPDATE tasks SET secret_ciphertext='' WHERE task_id=? AND status IN "
+                    "('success', 'failed', 'cancelled', 'interrupted')",
+                    (task_id,),
+                )
 
     def set_status(
         self, task_id: str, status: str, *, error: Optional[str] = None,
@@ -252,60 +306,76 @@ class TaskStore:
         result = self.redact(task_id, result) if result is not None else result
         started_at = timestamp if status == "running" else None
         finished_at = timestamp if status in TERMINAL_STATUSES else None
-        with self._lock, self._db:
-            row = self._db.execute(
-                "SELECT status, cancel_requested FROM tasks WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            if not row:
-                raise KeyError(task_id)
-            if row["status"] in TERMINAL_STATUSES:
-                return self.get_task(task_id, detail=False)
-            if row["cancel_requested"] and status not in TERMINAL_STATUSES:
-                status = "cancelled"
-                finished_at = timestamp
-            self._db.execute(
-                """UPDATE tasks SET status=?, error=COALESCE(?, error),
-                   result_json=COALESCE(?, result_json), updated_at=?,
-                   started_at=COALESCE(?, started_at), finished_at=COALESCE(?, finished_at)
-                   WHERE task_id=?""",
-                (
-                    status, error,
-                    json.dumps(result, ensure_ascii=False) if result is not None else None,
-                    timestamp, started_at, finished_at, task_id,
-                ),
-            )
+        with self._lock:
+            self.flush_events()
+            with self._db:
+                row = self._db.execute(
+                    "SELECT status, cancel_requested FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                if not row:
+                    raise KeyError(task_id)
+                if row["status"] in TERMINAL_STATUSES:
+                    return self.get_task(task_id, detail=False)
+                if row["cancel_requested"] and status not in TERMINAL_STATUSES:
+                    status = "cancelled"
+                    finished_at = timestamp
+                self._db.execute(
+                    """UPDATE tasks SET status=?, error=COALESCE(?, error),
+                       result_json=COALESCE(?, result_json), updated_at=?,
+                       started_at=COALESCE(?, started_at), finished_at=COALESCE(?, finished_at)
+                       WHERE task_id=?""",
+                    (
+                        status, error,
+                        json.dumps(result, ensure_ascii=False) if result is not None else None,
+                        timestamp, started_at, finished_at, task_id,
+                    ),
+                )
+            if status in TERMINAL_STATUSES:
+                self._close_ndjson_handle(task_id)
         return self.get_task(task_id, detail=False)
 
     def append_event(self, task_id: str, event_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         payload = self.redact(task_id, payload)
-        with self._lock, self._db:
-            if not self._db.execute(
-                "SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)
-            ).fetchone():
-                raise KeyError(task_id)
-            seq = self.last_seq(task_id) + 1
+        with self._lock:
+            if task_id not in self._known_tasks:
+                if not self._db.execute(
+                    "SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone():
+                    raise KeyError(task_id)
+                self._known_tasks.add(task_id)
+            if task_id in self._seq_cache:
+                seq = self._seq_cache[task_id] + 1
+            else:
+                seq = self._db_last_seq(task_id) + 1
+            self._seq_cache[task_id] = seq
             timestamp = _now()
             payload_json = json.dumps(payload, ensure_ascii=False)
-            self._db.execute(
-                "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
-                (task_id, seq, event_type, timestamp, payload_json),
+            self._pending_events.append((task_id, seq, event_type, timestamp, payload_json))
+
+            event = {
+                "taskId": task_id, "seq": seq, "type": event_type,
+                "timestamp": timestamp, "payload": payload,
+            }
+            handle = self._ndjson_handles.get(task_id)
+            if handle is None:
+                handle = (self.log_dir / f"{task_id}.ndjson").open("a", encoding="utf-8")
+                self._ndjson_handles[task_id] = handle
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+            now_mono = time.monotonic()
+            should_flush = (
+                event_type != "log"
+                or len(self._pending_events) >= self._event_batch_size
+                or (now_mono - self._last_flush_ts) >= self._event_flush_interval
             )
-        event = {
-            "taskId": task_id, "seq": seq, "type": event_type,
-            "timestamp": timestamp, "payload": payload,
-        }
-        with (self.log_dir / f"{task_id}.ndjson").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+            if should_flush:
+                self.flush_events()
+            else:
+                handle.flush()
         return event
 
-    def redact(self, task_id: str, value: Any) -> Any:
-        with self._lock:
-            row = self._db.execute(
-                "SELECT secret_ciphertext FROM tasks WHERE task_id=?", (task_id,)
-            ).fetchone()
-        if not row or not row["secret_ciphertext"]:
-            return value
-        secret_tree = decrypt_secret_json(self.codec, row["secret_ciphertext"])
+    @staticmethod
+    def _extract_secret_strings(secret_tree: Any) -> Tuple[str, ...]:
         secrets: List[str] = []
 
         def collect(item: Any) -> None:
@@ -319,6 +389,28 @@ class TaskStore:
                 secrets.append(item)
 
         collect(secret_tree)
+        return tuple(secrets)
+
+    def _get_task_secrets(self, task_id: str) -> Tuple[str, ...]:
+        with self._lock:
+            cached = self._secret_cache.get(task_id)
+            if cached is not None:
+                return cached
+            row = self._db.execute(
+                "SELECT secret_ciphertext FROM tasks WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if not row or not row["secret_ciphertext"]:
+                self._secret_cache[task_id] = ()
+                return ()
+            secret_tree = decrypt_secret_json(self.codec, row["secret_ciphertext"])
+            secrets = self._extract_secret_strings(secret_tree)
+            self._secret_cache[task_id] = secrets
+            return secrets
+
+    def redact(self, task_id: str, value: Any) -> Any:
+        secrets = self._get_task_secrets(task_id)
+        if not secrets:
+            return value
 
         def clean(item: Any) -> Any:
             if isinstance(item, dict):
@@ -327,19 +419,30 @@ class TaskStore:
                 return [clean(nested) for nested in item]
             if isinstance(item, str):
                 for secret in secrets:
-                    item = item.replace(secret, "[redacted]")
+                    if secret in item:
+                        item = item.replace(secret, "[redacted]")
             return item
 
         return clean(value)
 
-    def last_seq(self, task_id: str) -> int:
+    def _db_last_seq(self, task_id: str) -> int:
         row = self._db.execute(
             "SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE task_id = ?", (task_id,)
         ).fetchone()
         return int(row["seq"] if row else 0)
 
+    def last_seq(self, task_id: str) -> int:
+        with self._lock:
+            if task_id in self._seq_cache:
+                return self._seq_cache[task_id]
+            seq = self._db_last_seq(task_id)
+            self._seq_cache[task_id] = seq
+            return seq
+
     def list_events(self, task_id: str, after: int = 0) -> List[Dict[str, Any]]:
         with self._lock:
+            if self._pending_events:
+                self.flush_events()
             rows = self._db.execute(
                 "SELECT * FROM events WHERE task_id=? AND seq>? ORDER BY seq", (task_id, after)
             ).fetchall()
@@ -388,31 +491,53 @@ class TaskStore:
                 + " ORDER BY created_at DESC, queue_seq DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
-            return [self._task_from_row(row, detail=False) for row in rows]
+            tasks = [self._task_from_row(row, detail=False) for row in rows]
+            if tasks:
+                task_ids = [t["taskId"] for t in tasks]
+                placeholders = ",".join("?" for _ in task_ids)
+                art_rows = self._db.execute(
+                    f"SELECT * FROM artifacts WHERE task_id IN ({placeholders}) ORDER BY created_at",
+                    task_ids,
+                ).fetchall()
+                by_task: Dict[str, List[Dict[str, Any]]] = {}
+                for a in art_rows:
+                    by_task.setdefault(a["task_id"], []).append({
+                        "artifactId": a["artifact_id"],
+                        "name": a["name"],
+                        "mimeType": a["mime_type"],
+                        "sizeBytes": a["size_bytes"],
+                        "createdAt": a["created_at"],
+                    })
+                for t in tasks:
+                    t["artifacts"] = by_task.get(t["taskId"], [])
+            return tasks
 
     def request_cancel(self, task_id: str, profile_id: Optional[str] = None) -> Dict[str, Any]:
         timestamp = _now()
-        with self._lock, self._db:
-            row = self._db.execute(
-                "SELECT status FROM tasks WHERE task_id=?"
-                + (" AND profile_id=?" if profile_id is not None else ""),
-                (task_id, profile_id) if profile_id is not None else (task_id,),
-            ).fetchone()
-            if not row:
-                raise KeyError(task_id)
-            if row["status"] in TERMINAL_STATUSES:
-                raise ValueError("Task is already terminal")
-            if row["status"] == "queued":
-                self._db.execute(
-                    """UPDATE tasks SET cancel_requested=1, status='cancelled',
-                       updated_at=?, finished_at=? WHERE task_id=?""",
-                    (timestamp, timestamp, task_id),
-                )
-            else:
-                self._db.execute(
-                    "UPDATE tasks SET cancel_requested=1, updated_at=? WHERE task_id=?",
-                    (timestamp, task_id),
-                )
+        with self._lock:
+            self.flush_events()
+            with self._db:
+                row = self._db.execute(
+                    "SELECT status FROM tasks WHERE task_id=?"
+                    + (" AND profile_id=?" if profile_id is not None else ""),
+                    (task_id, profile_id) if profile_id is not None else (task_id,),
+                ).fetchone()
+                if not row:
+                    raise KeyError(task_id)
+                if row["status"] in TERMINAL_STATUSES:
+                    raise ValueError("Task is already terminal")
+                if row["status"] == "queued":
+                    self._db.execute(
+                        """UPDATE tasks SET cancel_requested=1, status='cancelled',
+                           updated_at=?, finished_at=? WHERE task_id=?""",
+                        (timestamp, timestamp, task_id),
+                    )
+                    self._close_ndjson_handle(task_id)
+                else:
+                    self._db.execute(
+                        "UPDATE tasks SET cancel_requested=1, updated_at=? WHERE task_id=?",
+                        (timestamp, task_id),
+                    )
         return self.get_task(task_id, detail=False, profile_id=profile_id)
 
     def is_cancel_requested(self, task_id: str) -> bool:

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -392,6 +393,33 @@ def npm_isolated_prefix_dir() -> Path:
     return prefix
 
 
+_SHIM_LOCK = threading.Lock()
+
+
+def _write_if_changed(path: Path, data: bytes, *, executable: bool = False) -> None:
+    """Atomically write *data* to *path* only when content differs."""
+    try:
+        if path.is_file() and path.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        if executable:
+            try:
+                tmp.chmod(0o755)
+            except Exception:
+                pass
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def node_shim_dir() -> Path:
     """Return (and create) a directory containing node/npm/npx shims for Node 14.
 
@@ -399,111 +427,91 @@ def node_shim_dir() -> Path:
     (for Git Bash / MSYS2 / Unix shell) so that whenever deploy.sh or npm is run,
     Node 14 and npm 6 are unconditionally used.
 
-    CRITICAL: shims must invoke ``node <npm-cli.js>`` directly.  Stock
-    ``npm.cmd`` / ``npm`` scripts call ``npm prefix -g`` and, when a newer npm
-    is installed in the global prefix (common with Volta Node 18+/22), re-exec
-    that foreign CLI under Node 14 — which fails with
-    ``npm v10 is known not to run on Node.js v14`` / ``Unexpected token &&=``.
+    Thread-safe and idempotent: existing up-to-date shims are not rewritten,
+    preventing race conditions during concurrent builds.
     """
     shim_dir = APP_DIR / "tmp" / "node-shims"
-    shim_dir.mkdir(parents=True, exist_ok=True)
+    with _SHIM_LOCK:
+        shim_dir.mkdir(parents=True, exist_ok=True)
 
-    node = bundled_node()
-    npm_cli = _node14_cli_js("npm")
-    npx_cli = _node14_cli_js("npx")
-    stock_npm = _stock_npm_path()
-    stock_npx = _stock_npx_path()
+        node = bundled_node()
+        npm_cli = _node14_cli_js("npm")
+        npx_cli = _node14_cli_js("npx")
+        stock_npm = _stock_npm_path()
+        stock_npx = _stock_npx_path()
 
-    if node:
-        # Create .cmd shims (Windows CMD / PowerShell).
-        # Write in binary mode with explicit \r\n to avoid Python text-mode
-        # double-converting \r\n into \r\r\n on Windows.
-        (shim_dir / "node.cmd").write_bytes(
-            f'@echo off\r\n"{node}" %*\r\n'.encode("utf-8")
-        )
-        # Prefer node+cli.js over stock npm.cmd (avoids global-prefix hijack).
-        if npm_cli:
-            (shim_dir / "npm.cmd").write_bytes(
-                f'@echo off\r\n"{node}" "{npm_cli}" %*\r\n'.encode("utf-8")
+        if node:
+            _write_if_changed(
+                shim_dir / "node.cmd",
+                f'@echo off\r\n"{node}" %*\r\n'.encode("utf-8"),
             )
-        elif stock_npm:
-            (shim_dir / "npm.cmd").write_bytes(
-                f'@echo off\r\n"{stock_npm}" %*\r\n'.encode("utf-8")
-            )
-        if npx_cli:
-            (shim_dir / "npx.cmd").write_bytes(
-                f'@echo off\r\n"{node}" "{npx_cli}" %*\r\n'.encode("utf-8")
-            )
-        elif stock_npx:
-            (shim_dir / "npx.cmd").write_bytes(
-                f'@echo off\r\n"{stock_npx}" %*\r\n'.encode("utf-8")
+            if npm_cli:
+                _write_if_changed(
+                    shim_dir / "npm.cmd",
+                    f'@echo off\r\n"{node}" "{npm_cli}" %*\r\n'.encode("utf-8"),
+                )
+            elif stock_npm:
+                _write_if_changed(
+                    shim_dir / "npm.cmd",
+                    f'@echo off\r\n"{stock_npm}" %*\r\n'.encode("utf-8"),
+                )
+            if npx_cli:
+                _write_if_changed(
+                    shim_dir / "npx.cmd",
+                    f'@echo off\r\n"{node}" "{npx_cli}" %*\r\n'.encode("utf-8"),
+                )
+            elif stock_npx:
+                _write_if_changed(
+                    shim_dir / "npx.cmd",
+                    f'@echo off\r\n"{stock_npx}" %*\r\n'.encode("utf-8"),
+                )
+
+            node_posix = str(node).replace("\\", "/")
+            _write_if_changed(
+                shim_dir / "node",
+                f'#!/bin/sh\nexec "{node_posix}" "$@"\n'.encode("utf-8"),
+                executable=True,
             )
 
-        # Create shell shims (Git Bash on Windows and POSIX systems).
-        # CRITICAL: use newline='\n' so Python does NOT convert \n -> \r\n on
-        # Windows.  A CRLF shebang (#!/bin/sh\r) is unrecognised by bash and
-        # causes it to silently skip the shim, falling back to Volta's npm.
-        node_posix = str(node).replace("\\", "/")
-        shim_node = shim_dir / "node"
-        shim_node.write_text(
-            f'#!/bin/sh\nexec "{node_posix}" "$@"\n',
-            encoding="utf-8", newline="\n"
-        )
-        try:
-            shim_node.chmod(0o755)
-        except Exception:
-            pass
+            if npm_cli:
+                npm_cli_posix = npm_cli.replace("\\", "/")
+                _write_if_changed(
+                    shim_dir / "npm",
+                    f'#!/bin/sh\nexec "{node_posix}" "{npm_cli_posix}" "$@"\n'.encode("utf-8"),
+                    executable=True,
+                )
+            elif stock_npm:
+                npm_posix = str(stock_npm).replace("\\", "/")
+                _write_if_changed(
+                    shim_dir / "npm",
+                    f'#!/bin/sh\nexec "{npm_posix}" "$@"\n'.encode("utf-8"),
+                    executable=True,
+                )
 
-        shim_npm = shim_dir / "npm"
-        if npm_cli:
-            npm_cli_posix = npm_cli.replace("\\", "/")
-            shim_npm.write_text(
-                f'#!/bin/sh\nexec "{node_posix}" "{npm_cli_posix}" "$@"\n',
-                encoding="utf-8", newline="\n"
-            )
-        elif stock_npm:
-            npm_posix = str(stock_npm).replace("\\", "/")
-            shim_npm.write_text(
-                f'#!/bin/sh\nexec "{npm_posix}" "$@"\n',
-                encoding="utf-8", newline="\n"
-            )
-        try:
-            shim_npm.chmod(0o755)
-        except Exception:
-            pass
-
-        shim_npx = shim_dir / "npx"
-        if npx_cli:
-            npx_cli_posix = npx_cli.replace("\\", "/")
-            shim_npx.write_text(
-                f'#!/bin/sh\nexec "{node_posix}" "{npx_cli_posix}" "$@"\n',
-                encoding="utf-8", newline="\n"
-            )
-        elif stock_npx:
-            npx_posix = str(stock_npx).replace("\\", "/")
-            shim_npx.write_text(
-                f'#!/bin/sh\nexec "{npx_posix}" "$@"\n',
-                encoding="utf-8", newline="\n"
-            )
-        try:
-            shim_npx.chmod(0o755)
-        except Exception:
-            pass
-    elif shutil.which("volta"):
-        # Fallback to Volta if no direct Node 14 directory was located
-        (shim_dir / "node.cmd").write_bytes(b'@echo off\r\nvolta run --node 14 node %*\r\n')
-        (shim_dir / "npm.cmd").write_bytes(b'@echo off\r\nvolta run --node 14 --npm 6 npm %*\r\n')
-        (shim_dir / "npx.cmd").write_bytes(b'@echo off\r\nvolta run --node 14 --npm 6 npx %*\r\n')
-        for tool, args in [("node", "--node 14 node"), ("npm", "--node 14 --npm 6 npm"), ("npx", "--node 14 --npm 6 npx")]:
-            shim = shim_dir / tool
-            shim.write_text(
-                f'#!/bin/sh\nexec volta run {args} "$@"\n',
-                encoding="utf-8", newline="\n"
-            )
-            try:
-                shim.chmod(0o755)
-            except Exception:
-                pass
+            if npx_cli:
+                npx_cli_posix = npx_cli.replace("\\", "/")
+                _write_if_changed(
+                    shim_dir / "npx",
+                    f'#!/bin/sh\nexec "{node_posix}" "{npx_cli_posix}" "$@"\n'.encode("utf-8"),
+                    executable=True,
+                )
+            elif stock_npx:
+                npx_posix = str(stock_npx).replace("\\", "/")
+                _write_if_changed(
+                    shim_dir / "npx",
+                    f'#!/bin/sh\nexec "{npx_posix}" "$@"\n'.encode("utf-8"),
+                    executable=True,
+                )
+        elif shutil.which("volta"):
+            _write_if_changed(shim_dir / "node.cmd", b'@echo off\r\nvolta run --node 14 node %*\r\n')
+            _write_if_changed(shim_dir / "npm.cmd", b'@echo off\r\nvolta run --node 14 --npm 6 npm %*\r\n')
+            _write_if_changed(shim_dir / "npx.cmd", b'@echo off\r\nvolta run --node 14 --npm 6 npx %*\r\n')
+            for tool, args in [("node", "--node 14 node"), ("npm", "--node 14 --npm 6 npm"), ("npx", "--node 14 --npm 6 npx")]:
+                _write_if_changed(
+                    shim_dir / tool,
+                    f'#!/bin/sh\nexec volta run {args} "$@"\n'.encode("utf-8"),
+                    executable=True,
+                )
 
     return shim_dir
 
@@ -555,12 +563,9 @@ def path_with_bundled_node(existing_path: Optional[str] = None) -> str:
 # Package manager resolution
 # ---------------------------------------------------------------------------
 
-def package_manager_executable(project_dir: Path) -> str:
-    """Determine the package manager executable for a project.
-
-    Always uses npm.
-    """
-    npm = bundled_npm()
+def package_manager_executable(project_dir: Path, version: str = "14") -> str:
+    """Determine the package manager executable for a project matching *version*."""
+    npm = bundled_npm(version)
     return npm or "npm"
 
 

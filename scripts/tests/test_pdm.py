@@ -105,6 +105,42 @@ class TestPdmUrlParsing(unittest.TestCase):
                 self.assertEqual(len(proxy_handlers), 1)
                 self.assertEqual(proxy_handlers[0].proxies.get("http"), "http://127.0.0.1:7890")
 
+    def test_remote_disconnected_retries_get_once_and_diagnoses_fake_ip_without_retrying_post(self):
+        import http.client
+
+        # 1) GET retries once and succeeds on second attempt
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = [
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            _FakeHttpResponse("<html>ok</html>"),
+        ]
+        client = WindchillPDMClient(DEFAULT_PDM_URL, "alice", "secret", opener=fake_opener)
+        status, body = client._request("/app/")
+        self.assertEqual(status, 200)
+        self.assertIn("ok", body)
+        self.assertEqual(fake_opener.open.call_count, 2)
+
+        # 2) Persistent RemoteDisconnected with Clash TUN fake-ip reports clear diagnostic
+        fake_opener2 = MagicMock()
+        fake_opener2.open.side_effect = http.client.RemoteDisconnected("Remote end closed connection without response")
+        client2 = WindchillPDMClient(DEFAULT_PDM_URL, "alice", "secret", opener=fake_opener2)
+        with patch("uploaders.pdm.socket.gethostbyname", return_value="198.18.0.42"):
+            with self.assertRaises(PdmError) as ctx:
+                client2._request("/app/")
+        self.assertIn("198.18.0.42", str(ctx.exception))
+        self.assertIn("fake-ip", str(ctx.exception))
+        self.assertEqual(fake_opener2.open.call_count, 2)
+
+        # 3) Non-idempotent POST must NEVER be retried on RemoteDisconnected
+        fake_opener3 = MagicMock()
+        fake_opener3.open.side_effect = http.client.RemoteDisconnected("Remote end closed connection without response")
+        client3 = WindchillPDMClient(DEFAULT_PDM_URL, "alice", "secret", opener=fake_opener3)
+        with patch("uploaders.pdm.socket.gethostbyname", return_value="192.168.30.118"):
+            with self.assertRaises(PdmError) as ctx:
+                client3._request("/ptc1/action?u8=1", data=b"a=1")
+        self.assertIn("192.168.30.118", str(ctx.exception))
+        self.assertEqual(fake_opener3.open.call_count, 1)
+
 
 class TestWindchillPdmClientFlow(unittest.TestCase):
     def test_submit_order_creates_folder_uploads_cache_and_creates_ticedan_doc(self):

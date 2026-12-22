@@ -113,25 +113,38 @@
       <!-- 提测单生成成功后的显式下载操作区 (100% 免疫浏览器静默拦截) -->
       <div
         v-if="latestOrderDownloads"
-        class="bg-blue-50/80 border border-blue-200/90 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in duration-200"
+        class="bg-blue-50/80 border border-blue-200/90 rounded-xl p-3.5 flex flex-col gap-2.5 animate-in fade-in duration-200"
       >
-        <div class="flex items-center gap-2.5 min-w-0">
-          <div class="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+        <div class="flex items-start justify-between gap-2 min-w-0">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div class="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+              </svg>
+            </div>
+            <div class="min-w-0">
+              <div class="text-xs font-semibold text-slate-800 truncate">
+                提测单已生成：{{ latestOrderDownloads.folderName || '提测目录' }}
+              </div>
+              <div class="text-[11px] text-slate-500">
+                请点击下方按钮直接下载到客户端本地电脑或预检提交 PDM：
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="p-1 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200/60 transition-colors shrink-0 cursor-pointer"
+            title="关闭提示"
+            @click="latestOrderDownloads = null"
+          >
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
             </svg>
-          </div>
-          <div class="min-w-0">
-            <div class="text-xs font-semibold text-slate-800 truncate">
-              提测单已生成：{{ latestOrderDownloads.folderName || '提测目录' }}
-            </div>
-            <div class="text-[11px] text-slate-500">
-              请点击下方按钮直接下载到客户端本地电脑：
-            </div>
-          </div>
+          </button>
         </div>
 
-        <div class="flex items-center gap-2 shrink-0 flex-wrap">
+        <div class="flex items-center gap-2 flex-wrap">
           <a
             v-if="latestOrderDownloads.excelUrl"
             :href="latestOrderDownloads.excelUrl"
@@ -192,17 +205,6 @@
           >
             <span>打开 PDM 目录</span>
           </a>
-
-          <button
-            type="button"
-            class="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200/60 transition-colors"
-            title="关闭提示"
-            @click="latestOrderDownloads = null"
-          >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
         </div>
       </div>
 

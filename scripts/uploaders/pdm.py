@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import base64
 import html as html_lib
+import http.client
 import http.cookiejar
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import random
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -508,6 +511,29 @@ def _parse_cache_descriptor_response(raw: str) -> Dict[str, Any]:
     raise PdmError("Windchill 缓存描述符格式异常")
 
 
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _diagnose_connection_issue(full_url: str) -> str:
+    """Return a concise diagnostic hint for intranet DNS / Clash TUN fake-ip issues."""
+    try:
+        host = (urllib.parse.urlparse(full_url).hostname or "").strip()
+        if not host:
+            return ""
+        resolved_ip = socket.gethostbyname(host)
+        ip_obj = ipaddress.ip_address(resolved_ip)
+        if ip_obj in _FAKE_IP_NET:
+            return (
+                f"（域名 {host} 被解析为代理虚拟 IP {resolved_ip}，说明部署机开启了 Clash/TUN fake-ip 拦截内网域名；"
+                f"请将 {host} 加入代理直连与 fake-ip-filter 规则，或关闭部署机代理 TUN 模式）"
+            )
+        if resolved_ip != host:
+            return f"（目标解析 IP: {resolved_ip}；请确认部署机可直连该内网地址且未被代理 TUN/防火墙拦截）"
+    except Exception:
+        pass
+    return ""
+
+
 class WindchillPDMClient:
     """Pure-HTTP Windchill client supporting Basic Auth, CSRF nonce, folder CRUD, and document upload."""
 
@@ -563,27 +589,43 @@ class WindchillPDMClient:
             req_headers.update(headers)
 
         req = urllib.request.Request(full_url, data=data, headers=req_headers, method=method)
-        try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-                return getattr(resp, "status", 200), body
-        except urllib.error.HTTPError as exc:
-            err_body = ""
+        is_idempotent_get = data is None and (method is None or method.upper() == "GET")
+        max_attempts = 2 if is_idempotent_get else 1
+        last_conn_err: Optional[Exception] = None
+
+        for attempt in range(max_attempts):
             try:
-                err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-            except Exception:
-                pass
-            if exc.code == 401:
-                raise PdmError("PDM 认证失败（401），请检查 PDM 账号和密码") from exc
-            if exc.code == 403:
-                raise PdmError("PDM 权限不足（403），当前账号无权访问目标文件夹或创建内容") from exc
-            if exc.code == 502:
-                raise PdmError(
-                    f"PDM 网关错误 (HTTP 502): {full_url}（常见原因：部署机开启了系统代理/Clash 拦截了内网域名，或 PDM 后端网关不可达）"
-                ) from exc
-            raise PdmError(f"PDM 请求失败 (HTTP {exc.code}): {full_url} {err_body[:240]}") from exc
-        except urllib.error.URLError as exc:
-            raise PdmError(f"无法连接 PDM 服务器 ({self.base_url}): {exc.reason}") from exc
+                with self._opener.open(req, timeout=self.timeout) as resp:
+                    body = resp.read().decode("utf-8", errors="replace")
+                    return getattr(resp, "status", 200), body
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+                except Exception:
+                    pass
+                if exc.code == 401:
+                    raise PdmError("PDM 认证失败（401），请检查 PDM 账号和密码") from exc
+                if exc.code == 403:
+                    raise PdmError("PDM 权限不足（403），当前账号无权访问目标文件夹或创建内容") from exc
+                if exc.code == 502:
+                    hint = _diagnose_connection_issue(full_url) or "（常见原因：部署机开启了系统代理/Clash 拦截了内网域名，或 PDM 后端网关不可达）"
+                    raise PdmError(f"PDM 网关错误 (HTTP 502): {full_url}{hint}") from exc
+                raise PdmError(f"PDM 请求失败 (HTTP {exc.code}): {full_url} {err_body[:240]}") from exc
+            except (http.client.RemoteDisconnected, ConnectionResetError) as exc:
+                last_conn_err = exc
+                if attempt + 1 < max_attempts:
+                    continue
+                hint = _diagnose_connection_issue(full_url) or "（常见原因：部署机代理 TUN 模式拦截了内网域名，或网络防火墙直接断开了连接）"
+                raise PdmError(f"PDM 连接被远端断开 ({full_url}): {exc}{hint}") from exc
+            except urllib.error.URLError as exc:
+                hint = _diagnose_connection_issue(full_url)
+                raise PdmError(f"无法连接 PDM 服务器 ({self.base_url}): {exc.reason}{hint}") from exc
+            except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as exc:
+                hint = _diagnose_connection_issue(full_url)
+                raise PdmError(f"PDM 网络异常 ({full_url}): {exc}{hint}") from exc
+
+        raise PdmError(f"PDM 连接失败 ({full_url}): {last_conn_err}")
 
     def _ensure_session(self) -> None:
         if self._session_warmed:

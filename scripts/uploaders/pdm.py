@@ -9,6 +9,7 @@ import http.cookiejar
 import json
 import logging
 import mimetypes
+import os
 import random
 import re
 import urllib.error
@@ -528,9 +529,16 @@ class WindchillPDMClient:
         token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
         self._auth_header = f"Basic {token}"
         self._cookie_jar = http.cookiejar.CookieJar()
-        self._opener = opener or urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self._cookie_jar)
-        )
+        if opener is not None:
+            self._opener = opener
+        else:
+            use_proxy = os.environ.get("ZBUILD_PDM_USE_PROXY", "").strip().lower() in ("1", "true", "yes")
+            handlers: List[Any] = [urllib.request.HTTPCookieProcessor(self._cookie_jar)]
+            if not use_proxy:
+                # Intranet Windchill servers (e.g. yarwardpdm.com.cn -> 192.168.x.x) must bypass
+                # Windows system / env HTTP proxies (Clash/V2Ray), which otherwise return HTTP 502.
+                handlers.insert(0, urllib.request.ProxyHandler({}))
+            self._opener = urllib.request.build_opener(*handlers)
         self._session_warmed = False
 
     def _request(
@@ -569,6 +577,10 @@ class WindchillPDMClient:
                 raise PdmError("PDM 认证失败（401），请检查 PDM 账号和密码") from exc
             if exc.code == 403:
                 raise PdmError("PDM 权限不足（403），当前账号无权访问目标文件夹或创建内容") from exc
+            if exc.code == 502:
+                raise PdmError(
+                    f"PDM 网关错误 (HTTP 502): {full_url}（常见原因：部署机开启了系统代理/Clash 拦截了内网域名，或 PDM 后端网关不可达）"
+                ) from exc
             raise PdmError(f"PDM 请求失败 (HTTP {exc.code}): {full_url} {err_body[:240]}") from exc
         except urllib.error.URLError as exc:
             raise PdmError(f"无法连接 PDM 服务器 ({self.base_url}): {exc.reason}") from exc

@@ -77,6 +77,34 @@ class TestPdmUrlParsing(unittest.TestCase):
         with self.assertRaises(PdmError):
             parse_pdm_folder_url("http://yarwardpdm.com.cn:8080/Windchill/app/#ptc1/homepage")
 
+    def test_client_bypasses_system_proxy_by_default(self):
+        import urllib.request
+        with patch.dict(
+            "os.environ",
+            {"HTTP_PROXY": "http://127.0.0.1:7890", "HTTPS_PROXY": "http://127.0.0.1:7890"},
+            clear=False,
+        ):
+            with patch.dict("os.environ", {"ZBUILD_PDM_USE_PROXY": ""}, clear=False):
+                client = WindchillPDMClient(DEFAULT_PDM_URL, "alice", "secret")
+                proxy_handlers = [
+                    h for h in client._opener.handlers
+                    if isinstance(h, urllib.request.ProxyHandler)
+                ]
+                # Passing ProxyHandler({}) suppresses urllib's default system/env ProxyHandler
+                # and registers zero proxy handlers on the OpenerDirector.
+                self.assertEqual(proxy_handlers, [])
+                http_handlers = client._opener.handle_open.get("http", [])
+                self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in http_handlers))
+
+            with patch.dict("os.environ", {"ZBUILD_PDM_USE_PROXY": "1"}, clear=False):
+                proxied_client = WindchillPDMClient(DEFAULT_PDM_URL, "alice", "secret")
+                proxy_handlers = [
+                    h for h in proxied_client._opener.handlers
+                    if isinstance(h, urllib.request.ProxyHandler)
+                ]
+                self.assertEqual(len(proxy_handlers), 1)
+                self.assertEqual(proxy_handlers[0].proxies.get("http"), "http://127.0.0.1:7890")
+
 
 class TestWindchillPdmClientFlow(unittest.TestCase):
     def test_submit_order_creates_folder_uploads_cache_and_creates_ticedan_doc(self):

@@ -1203,10 +1203,50 @@ export const webApi = {
       timeoutMs: DEFAULT_TIMEOUT_MS,
     }),
 
+  preflightPdm: (payload: {
+    excelPath?: string
+    orderNo: string
+    hospitalName: string
+    folderName?: string
+    docName?: string
+    targetFolderOid?: string
+    pdm?: Record<string, unknown>
+  }): Promise<{
+    success: boolean
+    readOnly?: boolean
+    canSubmit?: boolean
+    parentFolderTitle?: string
+    parentFolderUrl?: string
+    folderAction?: 'reuse' | 'create'
+    folderName?: string
+    folderOid?: string
+    folderUrl?: string
+    locationDisplay?: string
+    candidateFolders?: Array<{ oid: string; name: string; url: string }>
+    existingDocs?: Array<{ oid: string; name: string; typeText?: string; state?: string; number?: string }>
+    duplicateDocFound?: boolean
+    docName?: string
+    fileName?: string
+    fileSizeBytes?: number
+    docType?: string
+    attributes?: { testStage?: string; productCategory?: string; changeType?: string }
+    warnings?: string[]
+    message: string
+  }> =>
+    request('/api/pdm/preflight', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: LONG_OP_TIMEOUT_MS,
+    }),
+
   submitOrderToPdm: (payload: {
     excelPath: string
     orderNo: string
     hospitalName: string
+    folderName?: string
+    docName?: string
+    targetFolderOid?: string
+    allowDuplicateDoc?: boolean
     pdm?: Record<string, unknown>
   }): Promise<{
     success: boolean
@@ -1215,6 +1255,7 @@ export const webApi = {
     folderExisted?: boolean
     folderUrl?: string
     docName?: string
+    docOid?: string
     fileName?: string
     message: string
   }> =>

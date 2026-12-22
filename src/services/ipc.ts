@@ -147,10 +147,24 @@ export const ipc = {
   }): Promise<{ success: boolean; title?: string; folderOid?: string; containerOid?: string; message: string }> =>
     webApi.testPdm(payload),
 
+  preflightPdm: (payload: {
+    excelPath?: string
+    orderNo: string
+    hospitalName: string
+    folderName?: string
+    docName?: string
+    targetFolderOid?: string
+    pdm?: Record<string, unknown>
+  }) => webApi.preflightPdm(payload),
+
   submitOrderToPdm: (payload: {
     excelPath: string
     orderNo: string
     hospitalName: string
+    folderName?: string
+    docName?: string
+    targetFolderOid?: string
+    allowDuplicateDoc?: boolean
     pdm?: Record<string, unknown>
   }): Promise<{
     success: boolean
@@ -159,6 +173,7 @@ export const ipc = {
     folderExisted?: boolean
     folderUrl?: string
     docName?: string
+    docOid?: string
     fileName?: string
     message: string
   }> => webApi.submitOrderToPdm(payload),

@@ -220,6 +220,32 @@ class TestPdmOpenApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[1][0], "2026-2417-宣城市中心医院医院提测单.xlsx")
         self.assertGreater(captured[1][1], 1000)
 
+    async def test_open_pdm_preflight_endpoint(self):
+        with patch(
+            "server.pdm_open_api.preflight_order_to_pdm",
+            return_value={
+                "success": True,
+                "readOnly": True,
+                "canSubmit": True,
+                "folderAction": "reuse",
+                "folderName": "2026-2417宣城市中心医院",
+                "existingDocs": [],
+                "warnings": [],
+                "message": "预检通过",
+            },
+        ) as mock_pre:
+            async with self.client.post(
+                f"{self.base_url}/api/open/pdm/preflight",
+                json={"orderNo": "2026-2417", "hospitalName": "宣城市中心医院"},
+                headers=self._basic_headers(),
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                data = await resp.json()
+                self.assertTrue(data["success"])
+                self.assertTrue(data["readOnly"])
+                self.assertEqual(data["folderAction"], "reuse")
+            mock_pre.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

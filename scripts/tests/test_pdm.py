@@ -24,8 +24,10 @@ from uploaders.pdm import (
     DEFAULT_PDM_URL,
     PdmError,
     WindchillPDMClient,
+    _extract_upload_cache_descriptor,
     extract_windchill_base_url,
     parse_pdm_folder_url,
+    preflight_order_to_pdm,
     submit_order_to_pdm,
 )
 
@@ -114,6 +116,9 @@ class TestWindchillPdmClientFlow(unittest.TestCase):
                     '<input type="hidden" name="dialogButton" value="none">'
                     '<input type="hidden" name="operation" value="CREATE">'
                     '<input type="hidden" name="itemTypeInstanceId" value="WCTYPE|wt.folder.SubFolder~~NEW|1">'
+                    '<input type="hidden" name="FormProcessorDelegate" value="com.ptc.core.components.forms.NamePropertyProcessor">'
+                    '<input type="hidden" name="wizardValidationKey" value="create" disabled>'
+                    '<input type="hidden" name="FormProcessorDelegate" value="com.ptc.core.security.delegates.UpdatePermissionsFormDelegate" disabled>'
                     '<input type="text" name="folder$create$OR:wt.folder.SubFolder:177680081$___name_col_name___textbox" value="">'
                     "</form>"
                 )
@@ -132,10 +137,13 @@ class TestWindchillPdmClientFlow(unittest.TestCase):
                 return _FakeHttpResponse(
                     '<html><form>'
                     '<input type="hidden" name="uploadFeedback" value="">'
-                    '<input type="hidden" name="dummy" value="ok">'
+                    '<input type="hidden" name="masterUrl" value="http://yarwardpdm.com.cn:8080/Windchill/servlet/WindchillGW">'
                     '<input type="hidden" name="primaryFilepathInput" value="123:456:20:cached">'
                     "</form></html>"
                 )
+
+            if "/netmarkets/jsp/components/resetItemTypeInstanceId.jsp" in url:
+                return _FakeHttpResponse("WCTYPE|wt.doc.WTDocument|cn.com.ticedan~~NEW|9999")
 
             if "/ptc1/document/create?" in url:
                 return _FakeHttpResponse(
@@ -144,6 +152,9 @@ class TestWindchillPdmClientFlow(unittest.TestCase):
                     '<input type="hidden" name="dialogButton" value="none">'
                     '<input type="hidden" name="operation" value="CREATE">'
                     '<input type="hidden" name="itemTypeInstanceId" value="WCTYPE|wt.doc.WTDocument~~NEW|2">'
+                    '<input type="hidden" name="FormProcessorDelegate" value="com.ptc.windchill.enterprise.attachments.forms.PrimaryAttachmentSubFormProcessor">'
+                    '<input type="hidden" name="FormProcessorDelegate" value="com.ptc.core.components.forms.KeepCheckedOutDelegate">'
+                    '<input type="hidden" name="wizardValidationKey" value="create" disabled>'
                     '<select id="createType" name="doc$create$___createType___combobox"><option value="wt.doc.WTDocument|cn.com.ticedan">提测单</option></select>'
                     '<input type="file" name="___PRIMARY_FILE_wt.content.ApplicationData:999_cachedContentDescriptor___textbox">'
                     '<input type="hidden" name="CSRF_NONCE" id="CSRF_NONCE" value="">'
@@ -194,20 +205,43 @@ class TestWindchillPdmClientFlow(unittest.TestCase):
         self.assertEqual(res["docOid"], "OR:wt.doc.WTDocument:777666")
         self.assertIn("OR%3Awt.folder.SubFolder%3A999888", res["folderUrl"])
 
-        # Verify folder creation POST payload
+        # Verify folder creation POST payload (no duplicate delegates, wizardValidationKey included)
         folder_posts = [b for u, b, _ in requests_seen if "CreateFolderFormProcessor" in u and "/ptc1/action?" in u]
         self.assertEqual(len(folder_posts), 1)
-        folder_form = dict(urllib.parse.parse_qsl(folder_posts[0]))
+        folder_pairs = urllib.parse.parse_qsl(folder_posts[0])
+        folder_form = dict(folder_pairs)
         self.assertEqual(folder_form["dialogButton"], "okButton")
+        self.assertEqual(folder_form["wizardValidationKey"], "create")
+        folder_delegates = [v for k, v in folder_pairs if k == "FormProcessorDelegate"]
+        self.assertEqual(folder_delegates.count("com.ptc.core.components.forms.NamePropertyProcessor"), 1)
+        self.assertIn("com.ptc.core.security.delegates.UpdatePermissionsFormDelegate", folder_delegates)
         self.assertEqual(
             folder_form["folder$create$OR:wt.folder.SubFolder:177680081$___name_col_name___textbox"],
             "2026-2417宣城市中心医院",
         )
 
-        # Verify document creation POST payload
+        # Verify document creation POST payload (no duplicate delegates or empty CSRF, form validated before cache upload)
+        urls_seen = [u for u, _, _ in requests_seen]
+        self.assertLess(
+            next(i for i, u in enumerate(urls_seen) if "/ptc1/tcomp/attributesTable?" in u),
+            next(i for i, u in enumerate(urls_seen) if "/servlet/GetCacheDescriptorServlet?" in u),
+        )
         doc_posts = [b for u, b, _ in requests_seen if "CreateDocFormProcessor" in u and "/ptc1/action?" in u]
         self.assertEqual(len(doc_posts), 1)
-        doc_form = dict(urllib.parse.parse_qsl(doc_posts[0]))
+        doc_pairs = urllib.parse.parse_qsl(doc_posts[0])
+        doc_form = dict(doc_pairs)
+        self.assertEqual(doc_form["wizardValidationKey"], "create")
+        self.assertEqual(doc_form["itemTypeInstanceId"], "WCTYPE|wt.doc.WTDocument|cn.com.ticedan~~NEW|9999")
+        doc_delegates = [v for k, v in doc_pairs if k == "FormProcessorDelegate"]
+        self.assertEqual(
+            doc_delegates.count("com.ptc.windchill.enterprise.attachments.forms.PrimaryAttachmentSubFormProcessor"),
+            1,
+        )
+        self.assertEqual(
+            doc_delegates.count("com.ptc.core.components.forms.KeepCheckedOutDelegate"),
+            1,
+        )
+        self.assertEqual([v for k, v in doc_pairs if k == "CSRF_NONCE"], ["nonce-doc"])
         self.assertEqual(doc_form["doc$create$___createType___combobox"], DEFAULT_PDM_DOC_TYPE)
         self.assertEqual(doc_form["attr$ceshileixing"], DEFAULT_PDM_TEST_STAGE)
         self.assertEqual(doc_form["attr$chanpinfenlei"], DEFAULT_PDM_PRODUCT_CATEGORY)
@@ -232,6 +266,10 @@ class TestWindchillPdmClientFlow(unittest.TestCase):
             if url.endswith("/app/"):
                 return _FakeHttpResponse("<html>ok</html>")
             if "/ptc1/comp/folderbrowser_table" in url:
+                if "555444" in url:
+                    return _FakeHttpResponse(
+                        'PTC.ExtJSONTableConfig.chunk ={"id":"6","fromIndex":0,"totalCount":0,"transmissionState":"COMPLETED","resultState":"SUCCESSFUL","data":[]};'
+                    )
                 return _FakeHttpResponse(
                     'PTC.ExtJSONTableConfig.chunk ={"id":"2","fromIndex":0,"totalCount":0,"transmissionState":"OPEN","resultState":"SUCCESSFUL"};'
                 )
@@ -241,10 +279,12 @@ class TestWindchillPdmClientFlow(unittest.TestCase):
                     "transmissionState": "COMPLETED",
                     "data": [{
                         "oid": "OR:wt.folder.SubFolder:555444",
-                        "name": {"label": "2026-2417宣城市中心医院"},
+                        "name": {"label": "2026-2417 -宣城市中心医院"},
                         "type_icon": {"gui": {"text": "文件夹"}},
                     }],
                 }]))
+            if "/netmarkets/jsp/components/resetItemTypeInstanceId.jsp" in url:
+                return _FakeHttpResponse("WCTYPE|wt.doc.WTDocument|cn.com.ticedan~~NEW|555")
             if "/ptc1/folder/create?" in url:
                 raise AssertionError("Should not create folder when it already exists")
             if "/servlet/GetCacheDescriptorServlet?" in url:
@@ -291,6 +331,117 @@ class TestWindchillPdmClientFlow(unittest.TestCase):
         self.assertTrue(res["success"])
         self.assertTrue(res["folderExisted"])
         self.assertEqual(res["folderOid"], "OR:wt.folder.SubFolder:555444")
+        self.assertEqual(res["folderName"], "2026-2417 -宣城市中心医院")
+
+    def test_inline_completed_chunk_and_readonly_preflight_and_duplicate_block(self):
+        requests_seen = []
+
+        def fake_open(req, timeout=30):
+            url = req.full_url
+            requests_seen.append(url)
+            if url.endswith("/app/"):
+                return _FakeHttpResponse("<html>ok</html>")
+            if "/ptc1/tcomp/infoPage?" in url:
+                return _FakeHttpResponse("PTC.navigation.setPageTitle('文件夹: 2026年提测单');")
+            if "/ptc1/comp/folderbrowser_table" in url:
+                if "195104043" in url:
+                    # Exact real Windchill inline COMPLETED chunk structure with nested braces
+                    inline_chunk = json.dumps({
+                        "id": "6",
+                        "fromIndex": 0,
+                        "totalCount": 1,
+                        "transmissionState": "COMPLETED",
+                        "resultState": "SUCCESSFUL",
+                        "data": [{
+                            "oid": "VR:wt.doc.WTDocument:195104057",
+                            "name": {"tooltip": "2026-2390-湖北省第三人民医院医院提测单"},
+                            "type_icon": {"gui": {"text": "提测单"}},
+                            "state": {"gui": {"comparable": "已发布"}},
+                            "number": {"gui": {"comparable": "50114014375"}},
+                        }],
+                    })
+                    return _FakeHttpResponse(f"PTC.ExtJSONTableConfig.chunk ={inline_chunk};")
+                return _FakeHttpResponse(
+                    'PTC.ExtJSONTableConfig.chunk ={"id":"4","fromIndex":0,"totalCount":0,"transmissionState":"OPEN","resultState":"SUCCESSFUL"};'
+                )
+            if "/ptc1/ds?" in url:
+                return _FakeHttpResponse(json.dumps([{
+                    "id": "4",
+                    "transmissionState": "COMPLETED",
+                    "data": [{
+                        "oid": "OR:wt.folder.SubFolder:195104043",
+                        "name": {"tooltip": "2026-2390-湖北省第三人民医院"},
+                        "type_icon": {"gui": {"text": "文件夹"}},
+                    }],
+                }]))
+            if "/netmarkets/jsp/components/resetItemTypeInstanceId.jsp" in url:
+                return _FakeHttpResponse("WCTYPE|wt.doc.WTDocument|cn.com.ticedan~~NEW|321")
+            if "/ptc1/document/create?" in url:
+                return _FakeHttpResponse(
+                    '<form name="mainform" method="POST" action="http://yarwardpdm.com.cn:8080/Windchill/ptc1/action?u8=1">'
+                    '<input type="hidden" name="CSRF_NONCE" value="nonce-doc">'
+                    '<input type="hidden" name="itemTypeInstanceId" value="WCTYPE|wt.doc.WTDocument~~NEW|2">'
+                    '<select id="createType" name="ct"><option value="wt.doc.WTDocument|cn.com.ticedan">提测单</option></select>'
+                    '<input type="file" name="___PRIMARY_FILE_wt.content.ApplicationData:1_cachedContentDescriptor___textbox">'
+                    "</form>"
+                )
+            if "/ptc1/tcomp/attributesTable?" in url:
+                return _FakeHttpResponse(
+                    '<input type="text" name="tcomp$___name_col_name___textbox" value="">'
+                    '<select id="ceshileixing_jieduan" name="s1"><option value="特殊订单">特殊订单</option></select>'
+                    '<select id="chanpinfenlei" name="s2"><option value="智慧病房">智慧病房</option></select>'
+                    '<select id="EC_Type" name="s3"><option value="计算机软件更改">计算机软件更改</option></select>'
+                )
+            raise AssertionError(f"Unexpected write/unknown URL during read-only preflight: {url}")
+
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = fake_open
+
+        with tempfile.TemporaryDirectory() as td:
+            excel = Path(td) / "2026-2390-湖北省第三人民医院医院提测单.xlsx"
+            excel.write_bytes(b"PK\x03\x04fake-xlsx-content")
+            with patch("uploaders.pdm.urllib.request.build_opener", return_value=fake_opener):
+                pre = preflight_order_to_pdm(
+                    {"username": "alice", "password": "secret"},
+                    excel,
+                    "2026-2390",
+                    "湖北省第三人民医院",
+                )
+                self.assertTrue(pre["success"])
+                self.assertTrue(pre["readOnly"])
+                self.assertEqual(pre["folderAction"], "reuse")
+                self.assertEqual(pre["folderOid"], "OR:wt.folder.SubFolder:195104043")
+                self.assertEqual(len(pre["existingDocs"]), 1)
+                self.assertTrue(pre["duplicateDocFound"])
+                self.assertFalse(pre["canSubmit"])
+                # Strictly zero write calls made
+                self.assertFalse(any("/ptc1/action" in u or "GetCacheDescriptorServlet" in u or "WindchillGW" in u for u in requests_seen))
+
+                # Duplicate upload into existing folder must be blocked unless allow_duplicate_doc=True
+                with self.assertRaises(PdmError) as ctx:
+                    submit_order_to_pdm(
+                        {"username": "alice", "password": "secret"},
+                        excel,
+                        "2026-2390",
+                        "湖北省第三人民医院",
+                    )
+                self.assertIn("已存在同名文档", str(ctx.exception))
+
+    def test_upload_cache_descriptor_extraction_is_strict_and_ignores_urls(self):
+        # Must extract formResult[2] (cached descriptor), never formResult[1] URL containing ':'
+        html_ok = (
+            '<html><form>'
+            '<input type="hidden" name="uploadFeedback" value="">'
+            '<input type="hidden" name="masterUrl" value="http://yarwardpdm.com.cn:8080/Windchill/servlet/WindchillGW">'
+            '<input type="hidden" name="primaryFilepathInput" value="9486424:9568308:12345:cached">'
+            '</form></html>'
+        )
+        self.assertEqual(_extract_upload_cache_descriptor(html_ok), "9486424:9568308:12345:cached")
+
+        # Must NEVER silently succeed when formResult[2] is missing (even if uploadFeedback exists)
+        html_missing = '<html><form><input type="hidden" name="uploadFeedback" value=""></form></html>'
+        with self.assertRaises(PdmError):
+            _extract_upload_cache_descriptor(html_missing)
 
 
 class TestPdmProfileSecretPersistence(unittest.TestCase):
@@ -392,6 +543,13 @@ class TestPipelinePdmToggle(unittest.TestCase):
                 record = pipeline.run()
             self.assertFalse(record.success)
             mock_submit.assert_not_called()
+
+    def test_pipeline_fails_run_when_pdm_upload_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            pipeline = self._make_pipeline(Path(td), create_order_dir=True, upload_to_pdm=True, build_success=True)
+            with patch("uploaders.pdm.submit_order_to_pdm", side_effect=PdmError("boom")):
+                record = pipeline.run()
+            self.assertFalse(record.success)
 
 
 if __name__ == "__main__":

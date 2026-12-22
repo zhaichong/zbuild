@@ -166,16 +166,29 @@ def create_order_directory(
     excel_path = target_dir / excel_name
 
     excel_created = False
+    excel_error = ""
     try:
         tmpl_path = find_template_file(order_dir_base)
         if tmpl_path and tmpl_path.exists():
             _fill_excel_template(tmpl_path, excel_path, folder_name, projects or [], order_notes=order_notes)
-            excel_created = True
+            excel_created = excel_path.is_file() and excel_path.stat().st_size > 0
         else:
             _generate_fallback_excel(excel_path, folder_name, projects or [], order_notes=order_notes)
-            excel_created = True
+            excel_created = excel_path.is_file() and excel_path.stat().st_size > 0
     except Exception as e:
+        excel_error = str(e)
         logger.warning(f"生成 Excel 提测单失败: {e}")
+
+    if not excel_created:
+        return {
+            "success": False,
+            "dir": str(target_dir),
+            "excel": "",
+            "excel_created": False,
+            "docx": "",
+            "docx_created": False,
+            "message": f"生成 Excel 提测单失败: {excel_error or '未能写入有效文件'}",
+        }
 
     # Copy Upgrade Explanation Docx file (全部升级说明.docx)
     docx_created = False

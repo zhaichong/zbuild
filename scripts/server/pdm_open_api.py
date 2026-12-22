@@ -43,6 +43,7 @@ from uploaders.pdm import (
     build_pdm_folder_url,
     extract_windchill_base_url,
     parse_pdm_folder_url,
+    preflight_order_to_pdm,
     submit_order_to_pdm,
 )
 
@@ -401,6 +402,61 @@ async def handle_open_pdm_create_document(request: web.Request) -> web.Response:
         return web.json_response({"success": False, "message": str(exc)}, status=400)
 
 
+async def handle_open_pdm_preflight(request: web.Request) -> web.Response:
+    """Strictly read-only preflight API before uploading an undeletable document to PDM."""
+    _check_optional_api_key(request)
+    fields, uploaded_file = await _parse_json_or_multipart(request)
+    username = ""
+    try:
+        username, password = _resolve_credentials(request, fields)
+        _, pdm_url, folder_url = _resolve_target(request, fields)
+
+        order_no = str(fields.get("orderNo") or fields.get("order_no") or "").strip()
+        hospital_name = str(fields.get("hospitalName") or fields.get("hospital_name") or "").strip()
+        custom_folder_name = str(fields.get("folderName") or fields.get("folder_name") or "").strip()
+        target_folder_oid = str(fields.get("targetFolderOid") or fields.get("target_folder_oid") or "").strip()
+        doc_name = str(fields.get("docName") or fields.get("doc_name") or "").strip() or None
+        if not custom_folder_name and (not order_no or not hospital_name):
+            raise PdmError("请提供 orderNo 和 hospitalName（或提供自定义 folderName）")
+
+        pdm_config = {
+            "url": pdm_url,
+            "folder_url": folder_url,
+            "username": username,
+            "password": password,
+            "doc_type": str(fields.get("docType") or fields.get("doc_type") or DEFAULT_PDM_DOC_TYPE).strip(),
+            "test_stage": str(fields.get("testStage") or fields.get("test_stage") or DEFAULT_PDM_TEST_STAGE).strip(),
+            "product_category": str(
+                fields.get("productCategory") or fields.get("product_category") or DEFAULT_PDM_PRODUCT_CATEGORY
+            ).strip(),
+            "change_type": str(fields.get("changeType") or fields.get("change_type") or DEFAULT_PDM_CHANGE_TYPE).strip(),
+        }
+
+        def _run():
+            with tempfile.TemporaryDirectory(prefix="zbuild-pdm-preflight-") as tmp_dir:
+                excel_path: Optional[Path] = None
+                if uploaded_file:
+                    filename, file_bytes = uploaded_file
+                    excel_path = Path(tmp_dir) / filename
+                    excel_path.write_bytes(file_bytes)
+                return preflight_order_to_pdm(
+                    pdm_config,
+                    excel_path,
+                    order_no,
+                    hospital_name,
+                    folder_name=custom_folder_name,
+                    doc_name=doc_name,
+                    target_folder_oid=target_folder_oid,
+                )
+
+        res = await asyncio.get_running_loop().run_in_executor(None, _run)
+        _record_audit(request, "open_pdm.preflight", "success", submitter=username)
+        return web.json_response(res)
+    except PdmError as exc:
+        _record_audit(request, "open_pdm.preflight", "failed", submitter=username)
+        return web.json_response({"success": False, "message": str(exc)}, status=400)
+
+
 async def handle_open_pdm_submit_order(request: web.Request) -> web.Response:
     """One-stop API: ensure order folder exists and upload (or auto-generate) 提测单 Excel."""
     _check_optional_api_key(request)
@@ -413,6 +469,11 @@ async def handle_open_pdm_submit_order(request: web.Request) -> web.Response:
         order_no = str(fields.get("orderNo") or fields.get("order_no") or "").strip()
         hospital_name = str(fields.get("hospitalName") or fields.get("hospital_name") or "").strip()
         custom_folder_name = str(fields.get("folderName") or fields.get("folder_name") or "").strip()
+        target_folder_oid = str(fields.get("targetFolderOid") or fields.get("target_folder_oid") or "").strip()
+        allow_duplicate_doc = _parse_bool(
+            fields.get("allowDuplicateDoc") if "allowDuplicateDoc" in fields else fields.get("allow_duplicate_doc"),
+            False,
+        )
         if not custom_folder_name and (not order_no or not hospital_name):
             raise PdmError("请提供 orderNo 和 hospitalName（或提供自定义 folderName 与上传文件）")
 
@@ -461,38 +522,16 @@ async def handle_open_pdm_submit_order(request: web.Request) -> web.Response:
                     excel_path = Path(str(gen["excel"]))
                     generated_excel = True
 
-                if custom_folder_name or doc_name:
-                    target = parse_pdm_folder_url(folder_url, base_url=pdm_url)
-                    folder_name = custom_folder_name or f"{order_no}{hospital_name}"
-                    client = WindchillPDMClient(target.base_url, username, password)
-                    existing_oid = client.find_subfolder(target.container_oid, target.folder_oid, folder_name)
-                    folder_existed = bool(existing_oid)
-                    order_folder_oid = existing_oid or client.create_folder(
-                        target.container_oid, target.folder_oid, folder_name
-                    )
-                    doc_res = client.create_test_order_document(
-                        target.container_oid,
-                        order_folder_oid,
-                        excel_path,
-                        doc_name=doc_name,
-                        doc_type=pdm_config["doc_type"],
-                        test_stage=pdm_config["test_stage"],
-                        product_category=pdm_config["product_category"],
-                        change_type=pdm_config["change_type"],
-                    )
-                    res = {
-                        "success": True,
-                        "folderOid": order_folder_oid,
-                        "folderName": folder_name,
-                        "folderExisted": folder_existed,
-                        "folderUrl": build_pdm_folder_url(target.base_url, target.container_oid, order_folder_oid),
-                        "docName": doc_res["docName"],
-                        "docOid": doc_res.get("docOid", ""),
-                        "fileName": doc_res["fileName"],
-                        "message": f"已提交提测单 [{doc_res['docName']}] 到 PDM 文件夹 [{folder_name}]",
-                    }
-                else:
-                    res = submit_order_to_pdm(pdm_config, excel_path, order_no, hospital_name)
+                kwargs: Dict[str, Any] = {}
+                if custom_folder_name:
+                    kwargs["folder_name"] = custom_folder_name
+                if doc_name:
+                    kwargs["doc_name"] = doc_name
+                if target_folder_oid:
+                    kwargs["target_folder_oid"] = target_folder_oid
+                if allow_duplicate_doc:
+                    kwargs["allow_duplicate_doc"] = True
+                res = submit_order_to_pdm(pdm_config, excel_path, order_no, hospital_name, **kwargs)
 
                 res["generatedExcel"] = generated_excel
                 return res
@@ -548,6 +587,36 @@ def build_openapi_spec(server_origin: str) -> Dict[str, Any]:
                         },
                     },
                     "responses": {"200": {"description": "连接成功返回目标文件夹标题与 OID"}},
+                }
+            },
+            "/api/open/pdm/preflight": {
+                "post": {
+                    "summary": "只读预检（不上传、不建目录，检查同名目录/同名文档与表单下拉项合法性）",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["orderNo", "hospitalName"],
+                                    "properties": {
+                                        "username": {"type": "string"},
+                                        "password": {"type": "string"},
+                                        "orderNo": {"type": "string", "example": "2026-2417"},
+                                        "hospitalName": {"type": "string", "example": "宣城市中心医院"},
+                                        "folderName": {"type": "string"},
+                                        "docName": {"type": "string"},
+                                        "targetFolderOid": {"type": "string"},
+                                        "folderUrl": {"type": "string", "default": DEFAULT_PDM_FOLDER_URL},
+                                        "testStage": {"type": "string", "default": DEFAULT_PDM_TEST_STAGE},
+                                        "productCategory": {"type": "string", "default": DEFAULT_PDM_PRODUCT_CATEGORY},
+                                        "changeType": {"type": "string", "default": DEFAULT_PDM_CHANGE_TYPE},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "只读预检结果（含候选目录、已有文档与风险提醒）"}},
                 }
             },
             "/api/open/pdm/folders/list": {
@@ -801,6 +870,7 @@ def register_pdm_open_api_routes(app: web.Application) -> None:
     app.router.add_get("/api/open/pdm/docs", handle_open_pdm_docs)
     app.router.add_get("/api/open/pdm/openapi.json", handle_open_pdm_openapi)
     app.router.add_post("/api/open/pdm/test", handle_open_pdm_test)
+    app.router.add_post("/api/open/pdm/preflight", handle_open_pdm_preflight)
     app.router.add_post("/api/open/pdm/folders/list", handle_open_pdm_list_folders)
     app.router.add_post("/api/open/pdm/folders", handle_open_pdm_create_folder)
     app.router.add_post("/api/open/pdm/documents", handle_open_pdm_create_document)

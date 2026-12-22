@@ -9,7 +9,7 @@ import os
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, unquote
 
 import aiohttp
@@ -29,7 +29,7 @@ from server.security import PinnedResolver, assert_origin_allowed, resolve_safe_
 from server.task_manager import TaskManager
 from server.task_store import TaskStore
 from server.task_routes import register_task_routes
-from server.pdm_open_api import register_pdm_open_api_routes
+from server.pdm_open_api import assert_allowed_pdm_url, register_pdm_open_api_routes
 from server.workspace import WorkspaceManager
 from core.constants import (
     DEFAULT_PDM_CHANGE_TYPE,
@@ -40,7 +40,13 @@ from core.constants import (
     DEFAULT_PDM_URL,
     DEFAULT_SVN_ROOT,
 )
-from uploaders.pdm import PdmError, WindchillPDMClient, parse_pdm_folder_url, submit_order_to_pdm
+from uploaders.pdm import (
+    PdmError,
+    WindchillPDMClient,
+    parse_pdm_folder_url,
+    preflight_order_to_pdm,
+    submit_order_to_pdm,
+)
 import server.adb_service as adb_service
 import server.svn_browser as svn_browser
 
@@ -674,6 +680,11 @@ async def handle_order_dir_create(request: web.Request) -> web.Response:
         dir_path = res.get("dir", "")
         excel_path = res.get("excel", "")
         docx_path = res.get("docx", "")
+        if excel_path:
+            created_excels = request.app.setdefault("created_order_excels", set())
+            if len(created_excels) > 200:
+                created_excels.clear()
+            created_excels.add(str(Path(excel_path).resolve()))
         if dir_path:
             res["zipDownloadUrl"] = f"/api/order-dir/download-zip?path={quote(dir_path)}"
         if excel_path:
@@ -681,6 +692,42 @@ async def handle_order_dir_create(request: web.Request) -> web.Response:
         if docx_path:
             res["docxDownloadUrl"] = f"/api/order-dir/download-file?path={quote(docx_path)}"
     return web.json_response(res)
+
+
+def _merge_request_pdm_config(request: web.Request, payload: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    exec_cfg = request.app["execution_config"](request)
+    saved_pdm = dict(exec_cfg.get("pdm") or {})
+    override_pdm = payload.get("pdm") if isinstance(payload.get("pdm"), dict) else {}
+    merged_pdm = dict(saved_pdm)
+    for k, v in override_pdm.items():
+        if k == "password" and v in (None, "", "[configured]"):
+            continue
+        if v is not None:
+            merged_pdm[k] = v
+    pdm_url = str(merged_pdm.get("url") or DEFAULT_PDM_URL).strip()
+    folder_url = str(merged_pdm.get("folder_url") or merged_pdm.get("folderUrl") or DEFAULT_PDM_FOLDER_URL).strip()
+    allowed_hosts = request.app.get("pdm_allowed_hosts")
+    assert_allowed_pdm_url(pdm_url, allowed_hosts)
+    assert_allowed_pdm_url(folder_url, allowed_hosts)
+    return exec_cfg, merged_pdm
+
+
+def _validate_order_excel_path(request: web.Request, exec_cfg: Dict[str, Any], excel_raw: str) -> Path:
+    resolved_excel = Path(excel_raw).resolve()
+    if not resolved_excel.is_file() or resolved_excel.suffix.lower() not in (".xlsx", ".xls"):
+        raise PdmError(f"提测单 Excel 文件不存在或格式不支持: {resolved_excel.name}")
+
+    created_excels = request.app.get("created_order_excels") or set()
+    if str(resolved_excel) in created_excels:
+        return resolved_excel
+
+    order_dir_base = str(exec_cfg.get("order_dir_path") or "").strip()
+    if order_dir_base:
+        try:
+            resolved_excel.relative_to(Path(order_dir_base).resolve())
+        except ValueError:
+            raise web.HTTPForbidden(reason="提测单路径不在配置的提测目录范围内")
+    return resolved_excel
 
 
 async def handle_pdm_test(request: web.Request) -> web.Response:
@@ -696,6 +743,9 @@ async def handle_pdm_test(request: web.Request) -> web.Response:
         password = saved_pdm.get("password") or ""
 
     def _run():
+        allowed_hosts = request.app.get("pdm_allowed_hosts")
+        assert_allowed_pdm_url(pdm_url, allowed_hosts)
+        assert_allowed_pdm_url(folder_url, allowed_hosts)
         target = parse_pdm_folder_url(folder_url, base_url=pdm_url)
         client = WindchillPDMClient(target.base_url, username, str(password))
         return client.test_connection(target.container_oid, target.folder_oid)
@@ -709,44 +759,81 @@ async def handle_pdm_test(request: web.Request) -> web.Response:
         return web.json_response({"success": False, "message": f"PDM 连接测试异常: {exc}"})
 
 
+async def handle_pdm_preflight(request: web.Request) -> web.Response:
+    """Strictly read-only preflight inspection before irreversible PDM upload."""
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        return web.json_response({"success": False, "message": "请求参数格式错误"}, status=400)
+
+    try:
+        exec_cfg, merged_pdm = _merge_request_pdm_config(request, payload)
+        excel_raw = str(payload.get("excelPath") or payload.get("excel_path") or "").strip()
+        order_no = str(payload.get("orderNo") or payload.get("order_no") or "").strip()
+        hospital_name = str(payload.get("hospitalName") or payload.get("hospital_name") or "").strip()
+        folder_name = str(payload.get("folderName") or payload.get("folder_name") or "").strip()
+        doc_name = str(payload.get("docName") or payload.get("doc_name") or "").strip() or None
+        target_folder_oid = str(payload.get("targetFolderOid") or payload.get("target_folder_oid") or "").strip()
+
+        resolved_excel: Optional[Path] = None
+        if excel_raw:
+            resolved_excel = _validate_order_excel_path(request, exec_cfg, excel_raw)
+
+        def _run():
+            return preflight_order_to_pdm(
+                merged_pdm,
+                resolved_excel,
+                order_no,
+                hospital_name,
+                folder_name=folder_name,
+                doc_name=doc_name,
+                target_folder_oid=target_folder_oid,
+            )
+
+        res = await asyncio.get_running_loop().run_in_executor(None, _run)
+        return web.json_response(res)
+    except web.HTTPForbidden as exc:
+        return web.json_response({"success": False, "message": exc.reason}, status=403)
+    except PdmError as exc:
+        return web.json_response({"success": False, "message": str(exc)})
+    except Exception as exc:
+        return web.json_response({"success": False, "message": f"PDM 只读预检异常: {exc}"})
+
+
 async def handle_pdm_submit_order(request: web.Request) -> web.Response:
     payload = await request.json()
     if not isinstance(payload, dict):
         return web.json_response({"success": False, "message": "请求参数格式错误"}, status=400)
 
-    exec_cfg = request.app["execution_config"](request)
-    saved_pdm = dict(exec_cfg.get("pdm") or {})
-    override_pdm = payload.get("pdm") if isinstance(payload.get("pdm"), dict) else {}
-    merged_pdm = dict(saved_pdm)
-    for k, v in override_pdm.items():
-        if k == "password" and v in (None, "", "[configured]"):
-            continue
-        if v is not None:
-            merged_pdm[k] = v
-
-    excel_raw = str(payload.get("excelPath") or payload.get("excel_path") or "").strip()
-    order_no = str(payload.get("orderNo") or payload.get("order_no") or "").strip()
-    hospital_name = str(payload.get("hospitalName") or payload.get("hospital_name") or "").strip()
-    if not excel_raw:
-        return web.json_response({"success": False, "message": "缺少提测单 Excel 文件路径"}, status=400)
-
-    resolved_excel = Path(excel_raw).resolve()
-    if not resolved_excel.is_file() or resolved_excel.suffix.lower() not in (".xlsx", ".xls"):
-        return web.json_response({"success": False, "message": f"提测单 Excel 文件不存在或格式不支持: {resolved_excel.name}"}, status=400)
-
-    order_dir_base = str(exec_cfg.get("order_dir_path") or "").strip()
-    if order_dir_base:
-        try:
-            resolved_excel.relative_to(Path(order_dir_base).resolve())
-        except ValueError:
-            return web.json_response({"success": False, "message": "提测单路径不在配置的提测目录范围内"}, status=403)
-
-    def _run():
-        return submit_order_to_pdm(merged_pdm, resolved_excel, order_no, hospital_name)
-
     try:
+        exec_cfg, merged_pdm = _merge_request_pdm_config(request, payload)
+        excel_raw = str(payload.get("excelPath") or payload.get("excel_path") or "").strip()
+        order_no = str(payload.get("orderNo") or payload.get("order_no") or "").strip()
+        hospital_name = str(payload.get("hospitalName") or payload.get("hospital_name") or "").strip()
+        folder_name = str(payload.get("folderName") or payload.get("folder_name") or "").strip()
+        doc_name = str(payload.get("docName") or payload.get("doc_name") or "").strip() or None
+        target_folder_oid = str(payload.get("targetFolderOid") or payload.get("target_folder_oid") or "").strip()
+        allow_duplicate_doc = bool(payload.get("allowDuplicateDoc") or payload.get("allow_duplicate_doc"))
+        if not excel_raw:
+            return web.json_response({"success": False, "message": "缺少提测单 Excel 文件路径"}, status=400)
+
+        resolved_excel = _validate_order_excel_path(request, exec_cfg, excel_raw)
+
+        def _run():
+            return submit_order_to_pdm(
+                merged_pdm,
+                resolved_excel,
+                order_no,
+                hospital_name,
+                folder_name=folder_name,
+                doc_name=doc_name,
+                target_folder_oid=target_folder_oid,
+                allow_duplicate_doc=allow_duplicate_doc,
+            )
+
         res = await asyncio.get_running_loop().run_in_executor(None, _run)
         return web.json_response(res)
+    except web.HTTPForbidden as exc:
+        return web.json_response({"success": False, "message": exc.reason}, status=403)
     except PdmError as exc:
         return web.json_response({"success": False, "message": str(exc)})
     except Exception as exc:
@@ -1261,6 +1348,7 @@ def create_app(
     app.router.add_get("/api/order-dir/download-file", handle_order_dir_download_file)
     app.router.add_get("/api/order-dir/download-zip", handle_order_dir_download_zip)
     app.router.add_post("/api/pdm/test", handle_pdm_test)
+    app.router.add_post("/api/pdm/preflight", handle_pdm_preflight)
     app.router.add_post("/api/pdm/submit-order", handle_pdm_submit_order)
     app.router.add_get("/api/templates", handle_templates_list)
     app.router.add_get("/api/templates/{id}", handle_template_get)

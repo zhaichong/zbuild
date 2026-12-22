@@ -175,11 +175,11 @@
             v-if="latestOrderDownloads.excelPath"
             type="button"
             class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition-colors shadow-2xs cursor-pointer disabled:opacity-60"
-            :disabled="submittingToPdm"
-            title="在 PDM 中创建订单文件夹并上传此 Excel 提测单"
-            @click="onSubmitOrderToPdm"
+            :disabled="preflightingPdm || submittingToPdm"
+            title="先执行只读预检，核对目录、文档名与属性确认无误后再提交到 PDM"
+            @click="onStartPdmPreflight"
           >
-            <span>{{ submittingToPdm ? '提交 PDM 中...' : (latestOrderDownloads.pdmFolderUrl ? '重新提交到 PDM' : '提交到 PDM') }}</span>
+            <span>{{ preflightingPdm ? '预检中...' : (submittingToPdm ? '提交 PDM 中...' : (latestOrderDownloads.pdmFolderUrl ? '预检并再次提交 PDM' : '预检并提交到 PDM')) }}</span>
           </button>
 
           <a
@@ -305,6 +305,184 @@
         :current-value="pickerCurrentValue"
         @choose="onPickerChoose"
       />
+
+      <!-- PDM 只读预检与二次确认弹窗（防不可逆误传） -->
+      <div
+        v-if="pdmPreflightModal"
+        class="fixed inset-0 z-50 flex items-center justify-center p-4"
+      >
+        <div
+          class="absolute inset-0 bg-slate-900/50 backdrop-blur-xs"
+          @click="!submittingToPdm && (pdmPreflightModal = null)"
+        />
+        <div class="relative z-10 w-full max-w-xl rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[85vh]">
+          <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-bold text-slate-900">PDM 上传前只读预检确认</h3>
+              <p class="text-[11px] text-slate-500 mt-0.5">当前仅为只读检查，尚未向 PDM 创建任何文件夹或上传文件</p>
+            </div>
+            <button
+              type="button"
+              class="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
+              :disabled="submittingToPdm"
+              @click="pdmPreflightModal = null"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="p-5 overflow-y-auto space-y-3.5 text-xs">
+            <div class="rounded-xl bg-amber-50 border border-amber-300/80 p-3 text-amber-900 leading-relaxed">
+              <strong class="font-bold">重要提醒：</strong>Windchill PDM 中的文件夹与提测单文档<strong>上传后无法自行删除</strong>，请逐项核对以下目标位置、文档名称及属性后再确认提交。
+            </div>
+
+            <div
+              v-if="pdmPreflightModal.warnings && pdmPreflightModal.warnings.length"
+              class="rounded-xl bg-rose-50 border border-rose-200 p-3 text-rose-800 space-y-1"
+            >
+              <div class="font-bold">预检风险提醒：</div>
+              <div
+                v-for="(w, idx) in pdmPreflightModal.warnings"
+                :key="idx"
+              >
+                • {{ w }}
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 gap-2.5 rounded-xl bg-slate-50 border border-slate-200/80 p-3.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-slate-500 shrink-0">目标父目录</span>
+                <span class="font-semibold text-slate-800 truncate">{{ pdmPreflightModal.parentFolderTitle || '2026年提测单' }}</span>
+              </div>
+
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-slate-500 shrink-0">订单目录动作</span>
+                <span
+                  class="px-2 py-0.5 rounded-md font-semibold"
+                  :class="pdmSelectedFolderOid ? 'bg-emerald-100 text-emerald-700' : 'bg-indigo-100 text-indigo-700'"
+                >
+                  {{ pdmSelectedFolderOid ? '复用已有文件夹' : '将新建子文件夹' }}
+                </span>
+              </div>
+
+              <div
+                v-if="pdmPreflightModal.candidateFolders && pdmPreflightModal.candidateFolders.length > 0"
+                class="flex flex-col gap-1 pt-1"
+              >
+                <label class="text-slate-600 font-semibold">检测到同订单号已有文件夹（可切换复用目标）</label>
+                <select
+                  v-model="pdmSelectedFolderOid"
+                  class="form-input text-xs bg-white"
+                  @change="onPdmCandidateFolderChange"
+                >
+                  <option
+                    v-for="cand in pdmPreflightModal.candidateFolders"
+                    :key="cand.oid"
+                    :value="cand.oid"
+                  >
+                    复用已有：{{ cand.name }}
+                  </option>
+                  <option value="">不复用，新建：{{ pdmPreflightModal.folderName }}</option>
+                </select>
+              </div>
+
+              <div class="flex flex-col gap-1">
+                <label class="text-slate-600 font-semibold">目标订单文件夹名</label>
+                <input
+                  v-model="pdmConfirmFolderName"
+                  type="text"
+                  class="form-input text-xs bg-white"
+                  :disabled="Boolean(pdmSelectedFolderOid)"
+                >
+              </div>
+
+              <div class="flex flex-col gap-1">
+                <label class="text-slate-600 font-semibold">文档名称（可按需核对修改）</label>
+                <input
+                  v-model="pdmConfirmDocName"
+                  type="text"
+                  class="form-input text-xs bg-white"
+                >
+              </div>
+
+              <div class="flex items-center justify-between gap-2 pt-1">
+                <span class="text-slate-500 shrink-0">待上传文件</span>
+                <span class="font-mono text-[11px] text-slate-800 truncate" :title="pdmPreflightModal.fileName">
+                  {{ pdmPreflightModal.fileName }} ({{ Math.max(1, Math.round((pdmPreflightModal.fileSizeBytes || 0) / 1024)) }} KB)
+                </span>
+              </div>
+
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-slate-500 shrink-0">业务属性（已通过 Windchill 校验）</span>
+                <span class="text-slate-800 font-medium text-right">
+                  {{ pdmPreflightModal.attributes?.testStage }} / {{ pdmPreflightModal.attributes?.productCategory }} / {{ pdmPreflightModal.attributes?.changeType }}
+                </span>
+              </div>
+            </div>
+
+            <div
+              v-if="pdmPreflightModal.existingDocs && pdmPreflightModal.existingDocs.length > 0"
+              class="rounded-xl border border-slate-200 p-3 space-y-1.5"
+            >
+              <div class="font-semibold text-slate-700">
+                目标文件夹内已有文档（{{ pdmPreflightModal.existingDocs.length }} 个）：
+              </div>
+              <div
+                v-for="doc in pdmPreflightModal.existingDocs"
+                :key="doc.oid"
+                class="flex items-center justify-between gap-2 text-[11px] py-1 border-t border-slate-100 first:border-t-0"
+              >
+                <span class="text-slate-700 truncate">{{ doc.name }}</span>
+                <span class="text-slate-400 shrink-0">{{ doc.state || doc.typeText || doc.number }}</span>
+              </div>
+            </div>
+
+            <label
+              v-if="pdmPreflightModal.duplicateDocFound"
+              class="flex items-start gap-2 rounded-lg bg-rose-50 border border-rose-200 p-2.5 text-rose-800 cursor-pointer"
+            >
+              <input
+                v-model="pdmAllowDuplicateConfirm"
+                type="checkbox"
+                class="mt-0.5 accent-rose-600"
+              >
+              <span>我已知晓目标文件夹已存在同名提测单且无法删除，仍确认继续上传新文档</span>
+            </label>
+          </div>
+
+          <div class="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+            <a
+              v-if="pdmPreflightModal.folderUrl"
+              :href="pdmPreflightModal.folderUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-xs font-medium text-indigo-600 hover:underline"
+            >
+              先在浏览器打开 PDM 目录查看 ↗
+            </a>
+            <div class="flex items-center gap-2 ml-auto">
+              <button
+                type="button"
+                class="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+                :disabled="submittingToPdm"
+                @click="pdmPreflightModal = null"
+              >
+                取消（不上传）
+              </button>
+              <button
+                type="button"
+                class="px-4 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                :disabled="submittingToPdm || (pdmPreflightModal.duplicateDocFound && !pdmAllowDuplicateConfirm) || !pdmConfirmDocName.trim() || !pdmConfirmFolderName.trim()"
+                @click="onConfirmSubmitOrderToPdm"
+              >
+                {{ submittingToPdm ? '正在上传到 PDM...' : '确认上传到 PDM' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- 服务器模式: 服务器配置 -->
@@ -622,7 +800,29 @@ function onPickerChoose(value: string) {
 }
 
 const creatingOrderDir = ref(false)
+const preflightingPdm = ref(false)
 const submittingToPdm = ref(false)
+const pdmPreflightModal = ref<{
+  parentFolderTitle?: string
+  parentFolderUrl?: string
+  folderAction?: 'reuse' | 'create'
+  folderName?: string
+  folderOid?: string
+  folderUrl?: string
+  candidateFolders?: Array<{ oid: string; name: string; url: string }>
+  existingDocs?: Array<{ oid: string; name: string; typeText?: string; state?: string; number?: string }>
+  duplicateDocFound?: boolean
+  docName?: string
+  fileName?: string
+  fileSizeBytes?: number
+  attributes?: { testStage?: string; productCategory?: string; changeType?: string }
+  warnings?: string[]
+  message?: string
+} | null>(null)
+const pdmSelectedFolderOid = ref('')
+const pdmConfirmFolderName = ref('')
+const pdmConfirmDocName = ref('')
+const pdmAllowDuplicateConfirm = ref(false)
 const latestOrderDownloads = ref<{
   excelUrl?: string
   docxUrl?: string
@@ -727,7 +927,7 @@ async function onGenerateOrderDirManually() {
 
       store.showToast(res.message || '成功生成提测目录、Excel 提测单及 Word 升级说明', 'success')
       if (store.config.form.uploadToPdm && res.excel) {
-        await onSubmitOrderToPdm()
+        await onStartPdmPreflight()
       }
     } else {
       store.showToast('生成提测单失败: ' + (res?.message || '未知错误'), 'error')
@@ -756,7 +956,48 @@ function onToggleUploadToPdm() {
   scheduleAutoSave()
 }
 
-async function onSubmitOrderToPdm() {
+function onPdmCandidateFolderChange() {
+  const modal = pdmPreflightModal.value
+  if (!modal) return
+  const matched = (modal.candidateFolders || []).find((c) => c.oid === pdmSelectedFolderOid.value)
+  if (matched) {
+    pdmConfirmFolderName.value = matched.name
+  } else if (latestOrderDownloads.value?.orderNo && latestOrderDownloads.value?.hospitalName) {
+    pdmConfirmFolderName.value = `${latestOrderDownloads.value.orderNo}${latestOrderDownloads.value.hospitalName}`
+  }
+}
+
+async function onStartPdmPreflight() {
+  const info = latestOrderDownloads.value
+  if (!info || !info.excelPath || !info.orderNo || !info.hospitalName) {
+    store.showToast('请先生成提测单 Excel 文件', 'warning')
+    return
+  }
+  preflightingPdm.value = true
+  try {
+    const res = await ipc.preflightPdm({
+      excelPath: info.excelPath,
+      orderNo: info.orderNo,
+      hospitalName: info.hospitalName,
+    })
+    if (res && res.success) {
+      pdmPreflightModal.value = res
+      pdmSelectedFolderOid.value = res.folderOid || ''
+      pdmConfirmFolderName.value = res.folderName || `${info.orderNo}${info.hospitalName}`
+      pdmConfirmDocName.value = res.docName || ''
+      pdmAllowDuplicateConfirm.value = false
+    } else {
+      store.showToast('PDM 预检失败: ' + (res?.message || '未知错误'), 'error')
+    }
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e)
+    store.showToast('PDM 预检失败: ' + msg, 'error')
+  } finally {
+    preflightingPdm.value = false
+  }
+}
+
+async function onConfirmSubmitOrderToPdm() {
   const info = latestOrderDownloads.value
   if (!info || !info.excelPath || !info.orderNo || !info.hospitalName) {
     store.showToast('请先生成提测单 Excel 文件', 'warning')
@@ -768,9 +1009,14 @@ async function onSubmitOrderToPdm() {
       excelPath: info.excelPath,
       orderNo: info.orderNo,
       hospitalName: info.hospitalName,
+      folderName: pdmConfirmFolderName.value.trim() || undefined,
+      docName: pdmConfirmDocName.value.trim() || undefined,
+      targetFolderOid: pdmSelectedFolderOid.value || undefined,
+      allowDuplicateDoc: pdmAllowDuplicateConfirm.value || undefined,
     })
     if (res && res.success) {
       info.pdmFolderUrl = res.folderUrl || ''
+      pdmPreflightModal.value = null
       store.showToast(res.message || '已成功提交提测单到 PDM', 'success')
     } else {
       store.showToast('提交到 PDM 失败: ' + (res?.message || '未知错误'), 'error')

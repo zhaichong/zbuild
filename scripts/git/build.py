@@ -130,6 +130,8 @@ def build_project(
     artifact_paths: Union[List[str], Optional[str]] = None,
     on_line: Optional[callable] = None,
     isolated_workspace: bool = False,
+    skip_typecheck: Optional[bool] = None,
+    build_accel: Optional[bool] = None,
 ) -> Tuple[subprocess.CompletedProcess, Optional[Path]]:
     """Run the configured build command/script in the project directory.
 
@@ -213,6 +215,10 @@ def build_project(
             parent_branch=parent_branch,
         ),
     )
+    if skip_typecheck is not None:
+        env["ZBUILD_SKIP_TYPECHECK"] = "1" if skip_typecheck else "0"
+    if build_accel is not None:
+        env["ZBUILD_BUILD_ACCEL"] = "1" if build_accel else "0"
     if target_branch:
         env["BRANCH_NAME"] = str(target_branch)
         env["BUILD_BRANCH"] = str(target_branch)

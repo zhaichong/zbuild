@@ -117,7 +117,10 @@ def default_config() -> Dict[str, Any]:
         "skip_svn_commit": False,
         "node_required_version": "14.21.3",
         "use_build_cache": True,
-        "max_concurrent": 2,
+        "max_concurrent": 4,
+        "skip_typecheck": True,
+        "build_accel": True,
+        "batch_svn_commit": True,
         "build_command": DEFAULT_BUILD_COMMAND,
         "build_commands": dict(DEFAULT_BUILD_COMMANDS),
         "branch_build_commands": {},
@@ -152,9 +155,19 @@ def normalize_config(raw: Dict[str, Any]) -> Dict[str, Any]:
 
     # Normalize max_concurrent (parallel project workers, 1..8)
     try:
-        config["max_concurrent"] = max(1, min(8, int(config.get("max_concurrent", 2) or 2)))
+        config["max_concurrent"] = max(1, min(8, int(config.get("max_concurrent", 4) or 4)))
     except (TypeError, ValueError):
-        config["max_concurrent"] = 2
+        config["max_concurrent"] = 4
+
+    # Normalize build acceleration & batch SVN boolean flags
+    for bool_key in ("skip_typecheck", "build_accel", "batch_svn_commit"):
+        val = config.get(bool_key, True)
+        if isinstance(val, str):
+            config[bool_key] = val.strip().lower() not in ("0", "false", "no", "off")
+        elif val is None:
+            config[bool_key] = True
+        else:
+            config[bool_key] = bool(val)
 
     # Normalize svn_locations list
     raw_svn_locs = config.get("svn_locations")

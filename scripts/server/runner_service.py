@@ -25,7 +25,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 RUNNER_ENTRY = SCRIPTS_DIR / "electron_runner.py"
 
-MAX_CONCURRENT_RUNS = 2
+MAX_CONCURRENT_RUNS = 4
 QUICK_COMMAND_TIMEOUT = 60
 _DETECT_TOOLS_CACHE_TTL = 30.0
 

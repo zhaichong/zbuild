@@ -13,7 +13,7 @@ ALLOWED_TASK_TYPES = {"run", "order-deploy-run"}
 
 
 class TaskManager:
-    def __init__(self, store, runner, workspace, max_concurrency: int = 2):
+    def __init__(self, store, runner, workspace, max_concurrency: int = 4):
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be at least 1")
         self.store: TaskStore = store

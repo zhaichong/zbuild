@@ -12,10 +12,10 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
-from core.constants import DEFAULT_SVN_ROOT, UPGRADE_DOC_NAME, UPGRADE_DOC_PATH
+from core.constants import DATA_DIR, DEFAULT_SVN_ROOT, UPGRADE_DOC_NAME, UPGRADE_DOC_PATH
 from core.errors import UploadError
 from tools.exec import run_process
 from uploaders.base import BaseUploader, UploadResult
@@ -140,9 +140,16 @@ def svn_args(
     return args
 
 
+def _svn_temp_dir() -> str:
+    """Return a local data-dir temporary directory for SVN config/checkout dirs."""
+    tmp_dir = DATA_DIR / "tmp" / "svn-tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    return str(tmp_dir)
+
+
 def _svn_exe(config: Dict[str, Any]) -> str:
     """Return the SVN executable path from config or system."""
-    return config.get("svn_exe") or "svn"
+    return config.get("svn_exe") or (config.get("tools") or {}).get("svn") or "svn"
 
 
 def find_svnmucc(svn_exe: str = "svn") -> Optional[str]:
@@ -355,7 +362,7 @@ def upload_artifact_svnmucc(
     if not mucc:
         return UploadResult(success=False, target_url=svn_url, message="svnmucc not available")
 
-    cfg_dir = tempfile.mkdtemp(prefix="zbuild-svn-cfg-")
+    cfg_dir = tempfile.mkdtemp(prefix="zbuild-svn-cfg-", dir=_svn_temp_dir())
     try:
         auth = svn_args(username, password, config_dir=cfg_dir)
         parent_url = svn_url.rsplit("/", 1)[0] if "/" in svn_url else svn_url
@@ -495,7 +502,7 @@ def upload_artifact(
     work_dir = None
     # Isolated config-dir: auth material stays out of the user profile; multi-step
     # ops share one dir so we do not write credentials into ~/.subversion.
-    cfg_dir = tempfile.mkdtemp(prefix="zbuild-svn-cfg-")
+    cfg_dir = tempfile.mkdtemp(prefix="zbuild-svn-cfg-", dir=_svn_temp_dir())
 
     def _auth(with_password: bool = True) -> List[str]:
         return svn_args(
@@ -506,7 +513,7 @@ def upload_artifact(
 
     try:
         # Create a temporary working directory
-        work_dir = tempfile.mkdtemp(prefix="zbuild-svn-")
+        work_dir = tempfile.mkdtemp(prefix="zbuild-svn-", dir=_svn_temp_dir())
         parent_url = svn_url.rsplit("/", 1)[0] if "/" in svn_url else svn_url
 
         if log:
@@ -679,6 +686,283 @@ def upload_artifact(
             shutil.rmtree(cfg_dir, ignore_errors=True)
 
 
+def resolve_project_svn_target(
+    artifact: Path,
+    config: Dict[str, Any],
+    project_name: str = "",
+    branch: str = "",
+) -> Dict[str, Any]:
+    """Resolve SVN repository root, path segments, URLs, branch, and commit message."""
+    hospital_name = config.get("hospital_name", "")
+    order_no = config.get("order_no", "")
+
+    # All packages for an order normally share one directory ("前端" by
+    # default).  A project-specific leaf is retained only for legacy
+    # configurations that have not enabled the unified directory setting.
+    svn_leaf = ""
+    proj_branch = branch or ""
+    proj_svn_root = config.get("project_svn_roots", {}).get(project_name)
+    for proj in config.get("projects", []):
+        if proj.get("name") == project_name:
+            svn_leaf = proj.get("svn_leaf", project_name)
+            if not proj_branch:
+                proj_branch = proj.get("branch", "")
+            if proj.get("svn_root"):
+                proj_svn_root = proj.get("svn_root")
+            break
+    svn_root = proj_svn_root or config.get("svn_root", DEFAULT_SVN_ROOT)
+    if not svn_leaf and project_name:
+        svn_leaf = project_name
+    if not svn_leaf:
+        svn_leaf = artifact.stem.replace(".tar", "")
+    unified_directory = str(config.get("svn_upload_directory") or "").strip()
+    if unified_directory:
+        svn_leaf = unified_directory
+
+    # Build SVN URL with hospital/order hierarchy:
+    # svn_root/hospital_name/order_no/svn_leaf/artifact
+    path_segments: List[str] = []
+    if hospital_name:
+        path_segments.append(hospital_name)
+    if order_no:
+        path_segments.append(order_no)
+    if svn_leaf:
+        path_segments.append(svn_leaf)
+
+    dir_url = join_svn_url(svn_root, *path_segments) if path_segments else join_svn_url(svn_root)
+    svn_url = join_svn_url(dir_url, artifact.name)
+
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    commit_msg = (
+        f"Auto upload {project_name} branch {proj_branch} "
+        f"hospital {hospital_name} order {order_no} at {timestamp}"
+    )
+
+    return {
+        "svn_root": svn_root,
+        "path_segments": path_segments,
+        "dir_url": dir_url,
+        "svn_url": svn_url,
+        "proj_branch": proj_branch,
+        "commit_msg": commit_msg,
+    }
+
+
+def upload_artifacts_batch_svnmucc(
+    items: List[Dict[str, Any]],
+    config: Dict[str, Any],
+    log=None,
+) -> Dict[str, UploadResult]:
+    """Upload multiple project artifacts in one atomic ``svnmucc`` commit per target directory.
+
+    Each item in *items* contains ``{"project_name": str, "artifact": Path, "branch": str}``.
+    Returns a mapping ``project_name -> UploadResult``. When ``svnmucc`` is unavailable or
+    execution fails, returns failed ``UploadResult`` entries so callers can fall back to
+    per-project uploads transparently.
+    """
+    log_fn = _as_log_fn(log)
+    if not items:
+        return {}
+
+    svn_exe = _svn_exe(config)
+    mucc = find_svnmucc(svn_exe)
+    if not mucc:
+        return {
+            str(item.get("project_name", "")): UploadResult(
+                success=False,
+                message="svnmucc not available",
+            )
+            for item in items
+        }
+
+    username, password = _get_svn_creds(config)
+    hospital_name = config.get("hospital_name", "")
+    order_no = config.get("order_no", "")
+
+    if not username or not password:
+        if log_fn:
+            log_fn("警告：SVN 凭据未配置，批量上传可能会失败")
+
+    results: Dict[str, UploadResult] = {}
+    groups: Dict[Tuple[str, Tuple[str, ...], str], List[Dict[str, Any]]] = {}
+
+    for item in items:
+        proj_name = str(item.get("project_name", ""))
+        artifact = Path(item["artifact"])
+        branch = str(item.get("branch", "") or "")
+        target = resolve_project_svn_target(artifact, config, proj_name, branch=branch)
+        if not artifact.is_file():
+            results[proj_name] = UploadResult(
+                success=False,
+                target_url=target["svn_url"],
+                message=f"产物文件不存在: {artifact}",
+            )
+            continue
+
+        group_key = (
+            target["svn_root"],
+            tuple(target["path_segments"]),
+            target["dir_url"],
+        )
+        groups.setdefault(group_key, []).append({
+            "project_name": proj_name,
+            "artifact": artifact,
+            "branch": branch,
+            "target": target,
+            "file_size": artifact.stat().st_size,
+        })
+
+    for (svn_root, path_segments_tuple, dir_url), group_entries in groups.items():
+        group_start = time.time()
+        path_segments = list(path_segments_tuple)
+
+        # 1. Ensure target directory exists ONCE per group
+        if path_segments:
+            try:
+                ensure_svn_path(svn_exe, svn_root, path_segments, username, password, log_fn)
+            except Exception as exc:
+                err_msg = f"SVN目录创建失败: {exc}"
+                if log_fn:
+                    log_fn(err_msg)
+                elapsed = time.time() - group_start
+                for entry in group_entries:
+                    results[entry["project_name"]] = UploadResult(
+                        success=False,
+                        target_url=entry["target"]["svn_url"],
+                        message=err_msg,
+                        duration_seconds=elapsed,
+                    )
+                continue
+
+        cfg_dir = tempfile.mkdtemp(prefix="zbuild-svn-cfg-", dir=_svn_temp_dir())
+        try:
+            auth = svn_args(username, password, config_dir=cfg_dir)
+
+            # 2. List remote directory ONCE per group
+            list_r = run_process([svn_exe, "list", dir_url, *auth], timeout=30)
+            if list_r.returncode != 0:
+                err = (list_r.stderr or list_r.stdout or "").strip()
+                elapsed = time.time() - group_start
+                for entry in group_entries:
+                    results[entry["project_name"]] = UploadResult(
+                        success=False,
+                        target_url=entry["target"]["svn_url"],
+                        message=f"svn list failed before batch svnmucc: {err}",
+                        duration_seconds=elapsed,
+                    )
+                continue
+
+            existing_names = [
+                line.strip().rstrip("/")
+                for line in (list_r.stdout or "").splitlines()
+                if line.strip() and not line.strip().endswith("/")
+            ]
+
+            # 3. Build deduplicated rm + put actions + optional upgrade doc
+            actions: List[str] = []
+            new_dest_names: Set[str] = {entry["artifact"].name for entry in group_entries}
+            seen_rm: Set[str] = set()
+
+            for entry in group_entries:
+                dest_name = entry["artifact"].name
+                proj_name = entry["project_name"]
+                for old_name in existing_names:
+                    if old_name in seen_rm or old_name in new_dest_names:
+                        continue
+                    if _is_same_project_artifact(old_name, dest_name, proj_name):
+                        seen_rm.add(old_name)
+                        if log_fn:
+                            log_fn(f"发现历史产物，准备批量原子替换清理: {old_name}")
+                        actions.extend(["rm", join_svn_url(dir_url, old_name)])
+
+            for entry in group_entries:
+                actions.extend(["put", str(entry["artifact"]), entry["target"]["svn_url"]])
+
+            if UPGRADE_DOC_PATH.exists():
+                if UPGRADE_DOC_NAME in existing_names:
+                    if log_fn:
+                        log_fn(f"升级说明已存在，跳过上传: {UPGRADE_DOC_NAME}")
+                else:
+                    actions.extend(["put", str(UPGRADE_DOC_PATH), join_svn_url(dir_url, UPGRADE_DOC_NAME)])
+                    if log_fn:
+                        log_fn(f"补充上传升级说明: {UPGRADE_DOC_NAME}")
+
+            # 4. Single atomic svnmucc commit for the entire group
+            timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            proj_summary = ", ".join(
+                f"{e['project_name']}({e['target']['proj_branch']})"
+                if e["target"]["proj_branch"]
+                else e["project_name"]
+                for e in group_entries
+            )
+            commit_msg = (
+                f"Auto batch upload [{len(group_entries)}]: {proj_summary} "
+                f"hospital {hospital_name} order {order_no} at {timestamp}"
+            )
+            total_bytes = sum(e["file_size"] for e in group_entries)
+            if log_fn:
+                log_fn(
+                    f"⚡ 正在使用 svnmucc 批量原子提交 {len(group_entries)} 个产物 "
+                    f"({total_bytes / 1024 / 1024:.2f} MB) 到 {dir_url} ..."
+                )
+
+            cmd = [mucc, "-m", commit_msg, *auth, *actions]
+            timeout = max(120, 60 * len(group_entries))
+            r = run_process(cmd, timeout=timeout)
+            elapsed = time.time() - group_start
+
+            if r.returncode != 0:
+                err_msg = (r.stderr or r.stdout or "").strip()
+                if log_fn:
+                    log_fn(f"svnmucc 批量提交失败: {err_msg}")
+                for entry in group_entries:
+                    results[entry["project_name"]] = UploadResult(
+                        success=False,
+                        target_url=entry["target"]["svn_url"],
+                        message=f"svnmucc batch failed: {err_msg}",
+                        duration_seconds=elapsed,
+                    )
+                continue
+
+            commit_out = (r.stdout or "").strip()
+            rev_info = ""
+            for line in commit_out.splitlines():
+                if line.strip():
+                    if log_fn:
+                        log_fn(f"SVN: {line.strip()}")
+                    if "revision" in line.lower() or "r" in line.lower() or "版本" in line:
+                        rev_info = f" ({line.strip()})"
+
+            for entry in group_entries:
+                dest_name = entry["artifact"].name
+                results[entry["project_name"]] = UploadResult(
+                    success=True,
+                    target_url=entry["target"]["svn_url"],
+                    message=(
+                        f"⚡ 已通过 svnmucc 批量原子提交到 SVN "
+                        f"(共 {len(group_entries)} 个产物): {dest_name}{rev_info}"
+                    ),
+                    bytes_uploaded=entry["file_size"],
+                    duration_seconds=elapsed,
+                )
+        except Exception as exc:
+            elapsed = time.time() - group_start
+            if log_fn:
+                log_fn(f"svnmucc 批量提交异常: {exc}")
+            for entry in group_entries:
+                results[entry["project_name"]] = UploadResult(
+                    success=False,
+                    target_url=entry["target"]["svn_url"],
+                    message=f"svnmucc batch error: {exc}",
+                    duration_seconds=elapsed,
+                )
+        finally:
+            if cfg_dir and Path(cfg_dir).exists():
+                shutil.rmtree(cfg_dir, ignore_errors=True)
+
+    return results
+
+
 class SvnUploader(BaseUploader):
     """Upload artifacts to SVN.
 
@@ -696,52 +980,22 @@ class SvnUploader(BaseUploader):
         project_name: str = "",
     ) -> UploadResult:
         log_fn = _as_log_fn(log)
-        svn_root = config.get("svn_root", DEFAULT_SVN_ROOT)
         svn_exe = _svn_exe(config)
         skip_commit = config.get("skip_svn_commit", False)
         username, password = _get_svn_creds(config)
-        hospital_name = config.get("hospital_name", "")
-        order_no = config.get("order_no", "")
 
         if not username or not password:
             if log_fn:
                 log_fn("警告：SVN 凭据未配置，上传可能会失败")
 
-        # All packages for an order normally share one directory ("前端" by
-        # default).  A project-specific leaf is retained only for legacy
-        # configurations that have not enabled the unified directory setting.
-        svn_leaf = ""
-        proj_branch = ""
-        proj_svn_root = config.get("project_svn_roots", {}).get(project_name)
-        for proj in config.get("projects", []):
-            if proj.get("name") == project_name:
-                svn_leaf = proj.get("svn_leaf", project_name)
-                proj_branch = proj.get("branch", "")
-                if proj.get("svn_root"):
-                    proj_svn_root = proj.get("svn_root")
-                break
-        svn_root = proj_svn_root or config.get("svn_root", DEFAULT_SVN_ROOT)
-        if not svn_leaf and project_name:
-            svn_leaf = project_name
-        if not svn_leaf:
-            svn_leaf = artifact.stem.replace(".tar", "")
-        unified_directory = str(config.get("svn_upload_directory") or "").strip()
-        if unified_directory:
-            svn_leaf = unified_directory
-
-        # Build SVN URL with hospital/order hierarchy:
-        # svn_root/hospital_name/order_no/svn_leaf/artifact
-        path_segments = []
-        if hospital_name:
-            path_segments.append(hospital_name)
-        if order_no:
-            path_segments.append(order_no)
-        if svn_leaf:
-            path_segments.append(svn_leaf)
+        target = resolve_project_svn_target(artifact, config, project_name)
+        svn_root = target["svn_root"]
+        path_segments = target["path_segments"]
+        svn_url = target["svn_url"]
+        commit_msg = target["commit_msg"]
 
         # Ensure the directory path exists
         if path_segments:
-            dir_url = join_svn_url(svn_root, *path_segments)
             try:
                 ensure_svn_path(svn_exe, svn_root, path_segments, username, password, log_fn)
             except Exception as exc:
@@ -751,19 +1005,9 @@ class SvnUploader(BaseUploader):
                     success=False,
                     message=f"SVN目录创建失败: {exc}",
                 )
-        else:
-            dir_url = svn_root
 
-        svn_url = join_svn_url(dir_url, artifact.name)
         if log_fn:
             log_fn(f"SVN 上传目标: {svn_url}")
-
-        # Build rich commit message with full context
-        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        commit_msg = (
-            f"Auto upload {project_name} branch {proj_branch} "
-            f"hospital {hospital_name} order {order_no} at {timestamp}"
-        )
 
         return upload_artifact(
             artifact, svn_url, svn_exe,

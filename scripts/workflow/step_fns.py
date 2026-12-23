@@ -311,6 +311,8 @@ def step_build(ctx: StepContext) -> StepResult:
             artifact_paths=artifact_paths,
             on_line=lambda line: emit("log", {"level": "info", "message": line, "project": ctx.project_name}),
             isolated_workspace=isolated,
+            skip_typecheck=ctx.config.get("skip_typecheck"),
+            build_accel=ctx.config.get("build_accel"),
         )
         if artifact:
             if use_cache and cache and input_hash and artifact.is_file():

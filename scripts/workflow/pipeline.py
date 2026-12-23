@@ -10,7 +10,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.models import (
     StepStatus,
@@ -218,11 +218,13 @@ class Pipeline:
     # Single project execution
     # ------------------------------------------------------------------
 
-    def run_one(self, project_config: Dict[str, Any]) -> ProjectRunRecord:
-        """Execute the full step chain for a single project.
-
-        Returns a ``ProjectRunRecord`` with all step results.
-        """
+    def _run_one_internal(
+        self,
+        project_config: Dict[str, Any],
+        *,
+        defer_final_step: bool = False,
+    ) -> Tuple[ProjectRunRecord, Optional[StepContext], Optional[StepDefinition], int]:
+        """Execute steps for a single project, optionally deferring the final upload step."""
         name = project_config["name"]
         project_path = Path(project_config["path"])
         branch = project_config.get("branch", "")
@@ -256,12 +258,20 @@ class Pipeline:
             extra={"build_command": build_command},
         )
 
-        steps = get_steps(self.mode)
+        if defer_final_step and steps:
+            steps_to_run = steps[:-1]
+            deferred_step: Optional[StepDefinition] = steps[-1]
+            deferred_step_index = len(steps) - 1
+        else:
+            steps_to_run = steps
+            deferred_step = None
+            deferred_step_index = -1
+
         all_ok = True
         restore_error = ""
 
         try:
-            for idx, step_def in enumerate(steps):
+            for idx, step_def in enumerate(steps_to_run):
                 step_record = self._run_step(step_def, ctx, idx)
                 proj_record.steps.append(step_record)
 
@@ -315,10 +325,6 @@ class Pipeline:
                 else restore_error
             )
 
-        proj_record.finished_at = time.time()
-        proj_record.success = all_ok
-        proj_record.target_url = ctx.target_url
-
         if ctx.artifact_path:
             artifact = BuildArtifact(
                 path=str(ctx.artifact_path),
@@ -327,6 +333,14 @@ class Pipeline:
             artifact.compute_hash()
             proj_record.artifact = artifact
 
+        # If final upload step is deferred and build succeeded, pause before emitting projectResult
+        if defer_final_step and deferred_step is not None and all_ok:
+            return proj_record, ctx, deferred_step, deferred_step_index
+
+        proj_record.finished_at = time.time()
+        proj_record.success = all_ok
+        proj_record.target_url = ctx.target_url
+
         status_str = "成功" if all_ok else "失败"
         emit_log(f"项目 {name} 处理{status_str}", project=name)
         emit("projectResult", {
@@ -334,6 +348,14 @@ class Pipeline:
             "success": all_ok,
             "message": proj_record.error_message or status_str,
         })
+        return proj_record, None, None, -1
+
+    def run_one(self, project_config: Dict[str, Any]) -> ProjectRunRecord:
+        """Execute the full step chain for a single project.
+
+        Returns a ``ProjectRunRecord`` with all step results.
+        """
+        proj_record, _, _, _ = self._run_one_internal(project_config, defer_final_step=False)
         return proj_record
 
     # ------------------------------------------------------------------
@@ -343,24 +365,226 @@ class Pipeline:
     def _max_workers(self, project_count: int) -> int:
         """Compute how many projects may run concurrently.
 
-        Uses ``max_concurrent`` from the config (default 2), clamped to
+        Uses ``max_concurrent`` from the config (default 4), clamped to
         [1, 8] and bounded by the number of enabled projects.
         """
         try:
-            workers = max(1, min(8, int(self.config.get("max_concurrent", 2) or 2)))
+            workers = max(1, min(8, int(self.config.get("max_concurrent", 4) or 4)))
         except (TypeError, ValueError):
-            workers = 2
+            workers = 4
         return max(1, min(workers, project_count))
+
+    def _should_batch_svn(self, enabled_projects: List[Dict[str, Any]]) -> bool:
+        """Return True when multi-project SVN runs can batch all uploads via svnmucc."""
+        if self.mode != "svn":
+            return False
+        if len(enabled_projects) < 2:
+            return False
+        if self.config.get("skip_svn_commit", False):
+            return False
+        batch_flag = self.config.get("batch_svn_commit", True)
+        if batch_flag is False or (
+            isinstance(batch_flag, str) and batch_flag.strip().lower() in ("0", "false", "no", "off")
+        ):
+            return False
+
+        steps = get_steps(self.mode)
+        from workflow.step_fns import step_upload_svn
+        if not steps or steps[-1].fn is not step_upload_svn:
+            return False
+
+        from uploaders.svn import find_svnmucc
+        svn_exe = (
+            self.config.get("svn_exe")
+            or (self.config.get("tools") or {}).get("svn")
+            or self.config.get("svn_path")
+            or self.config.get("svnPath")
+            or ""
+        )
+        if not svn_exe:
+            try:
+                from workflow.step_fns import _detect_tools_cached
+                detected = _detect_tools_cached(self.config)
+                svn_exe = (detected.get("svn") or {}).get("path") or ""
+                if svn_exe:
+                    self.config["svn_exe"] = svn_exe
+            except Exception:
+                svn_exe = ""
+        return bool(find_svnmucc(svn_exe or "svn"))
+
+    def _finalize_single_deferred_upload(
+        self,
+        proj_record: ProjectRunRecord,
+        ctx: StepContext,
+        upload_step: StepDefinition,
+        step_idx: int,
+    ) -> None:
+        """Run the deferred single-project upload step (with retry) and emit projectResult."""
+        step_record = self._run_step(upload_step, ctx, step_idx)
+        proj_record.steps.append(step_record)
+        ok = step_record.status != StepStatus.FAILED
+        if not ok:
+            proj_record.error_message = step_record.message
+            emit_log(
+                f"项目 {ctx.project_name} 在步骤 '{upload_step.name}' 失败: {step_record.message}",
+                level="error",
+                project=ctx.project_name,
+            )
+        proj_record.success = ok
+        proj_record.target_url = ctx.target_url
+        proj_record.finished_at = time.time()
+        status_str = "成功" if ok else "失败"
+        emit_log(f"项目 {ctx.project_name} 处理{status_str}", project=ctx.project_name)
+        emit("projectResult", {
+            "project": ctx.project_name,
+            "success": ok,
+            "message": proj_record.error_message or status_str,
+        })
+
+    def _run_projects_batch_svn(
+        self,
+        enabled_projects: List[Dict[str, Any]],
+    ) -> List[ProjectRunRecord]:
+        """Build all projects in parallel, then commit all built artifacts in one svnmucc batch."""
+        workers = self._max_workers(len(enabled_projects))
+        results_by_index: Dict[
+            int, Tuple[ProjectRunRecord, Optional[StepContext], Optional[StepDefinition], int]
+        ] = {}
+
+        if workers <= 1:
+            for index, proj_config in enumerate(enabled_projects):
+                results_by_index[index] = self._run_one_internal(
+                    proj_config, defer_final_step=True
+                )
+        else:
+            emit_log(
+                f"并行构建已开启: {len(enabled_projects)} 个项目，并发数 {workers}（完成后批量原子提交 SVN）..."
+            )
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="zbuild-project") as executor:
+                futures = {
+                    executor.submit(self._run_one_internal, proj_config, defer_final_step=True): index
+                    for index, proj_config in enumerate(enabled_projects)
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    try:
+                        results_by_index[index] = future.result()
+                    except Exception as exc:
+                        proj_config = enabled_projects[index]
+                        name = proj_config.get("name", "?")
+                        logger.exception("Unexpected error while running project %s", name)
+                        emit_log(f"项目 {name} 执行异常: {exc}", level="error", project=name)
+                        failed_rec = ProjectRunRecord(
+                            project_name=name,
+                            branch=proj_config.get("branch", ""),
+                            success=False,
+                            started_at=time.time(),
+                            finished_at=time.time(),
+                            error_message=f"并行执行异常: {exc}",
+                        )
+                        emit("projectResult", {
+                            "project": name,
+                            "success": False,
+                            "message": failed_rec.error_message,
+                        })
+                        results_by_index[index] = (failed_rec, None, None, -1)
+
+        ready_entries: List[Tuple[ProjectRunRecord, StepContext, StepDefinition, int]] = []
+        for index in range(len(enabled_projects)):
+            proj_record, ctx, upload_step, step_idx = results_by_index[index]
+            if ctx is None or upload_step is None:
+                continue
+            if ctx.artifact_path is None:
+                self._finalize_single_deferred_upload(proj_record, ctx, upload_step, step_idx)
+                continue
+            ready_entries.append((proj_record, ctx, upload_step, step_idx))
+
+        if ready_entries:
+            batch_start = time.time()
+            for _, ctx, upload_step, step_idx in ready_entries:
+                emit_step_start(upload_step.name, step_idx, project=ctx.project_name)
+
+            batch_items = [
+                {
+                    "project_name": ctx.project_name,
+                    "artifact": ctx.artifact_path,
+                    "branch": ctx.branch,
+                }
+                for _, ctx, _, _ in ready_entries
+            ]
+            emit_log(
+                f"⚡ 启动 SVN 批量原子提交：共 {len(batch_items)} 个构建成功产物将合并为一次提交..."
+            )
+
+            try:
+                from uploaders.svn import upload_artifacts_batch_svnmucc
+                from workflow.step_fns import UPLOAD_LOCK
+
+                with UPLOAD_LOCK:
+                    batch_results = upload_artifacts_batch_svnmucc(
+                        batch_items,
+                        self.config,
+                        log=lambda msg: emit_log(msg),
+                    )
+            except Exception as exc:
+                logger.warning("Batch SVN upload raised unexpected exception: %s", exc)
+                batch_results = {}
+
+            batch_finished = time.time()
+
+            for proj_record, ctx, upload_step, step_idx in ready_entries:
+                res = batch_results.get(ctx.project_name) if isinstance(batch_results, dict) else None
+                if res is not None and res.success:
+                    step_record = StepRecord(
+                        name=upload_step.name,
+                        status=StepStatus.SUCCESS,
+                        attempts=1,
+                        max_retries=upload_step.max_retries,
+                        started_at=batch_start,
+                        finished_at=batch_finished,
+                        duration_seconds=res.duration_seconds or (batch_finished - batch_start),
+                        message=res.message or f"已上传到 SVN: {res.target_url}",
+                    )
+                    proj_record.steps.append(step_record)
+                    ctx.target_url = res.target_url
+                    proj_record.target_url = res.target_url
+                    proj_record.success = True
+                    proj_record.finished_at = time.time()
+                    emit_step_end(
+                        upload_step.name, True, step_record.message, step_idx, project=ctx.project_name
+                    )
+                    emit_log(f"项目 {ctx.project_name} 处理成功", project=ctx.project_name)
+                    emit("projectResult", {
+                        "project": ctx.project_name,
+                        "success": True,
+                        "message": "成功",
+                    })
+                else:
+                    fail_reason = res.message if res is not None else "批量提交异常"
+                    emit_log(
+                        f"SVN 批量提交未成功 ({fail_reason})，自动回退到单项目上传: {ctx.project_name}",
+                        level="warning",
+                        project=ctx.project_name,
+                    )
+                    self._finalize_single_deferred_upload(proj_record, ctx, upload_step, step_idx)
+
+        return [results_by_index[index][0] for index in range(len(enabled_projects))]
 
     def _run_projects(self, enabled_projects: List[Dict[str, Any]]) -> List[ProjectRunRecord]:
         """Run all enabled projects, optionally in parallel.
 
-        Projects run concurrently up to ``max_concurrent`` workers (default 2).
-        The upload phase is serialized by ``UPLOAD_LOCK`` inside the step
-        functions, so builds overlap while SVN commits / SFTP deploys queue up.
-        Records are returned in submission order; an unexpected exception in
-        one project is recorded as a failed record instead of aborting the run.
+        Projects run concurrently up to ``max_concurrent`` workers (default 4).
+        When running 2+ projects in SVN mode with ``svnmucc`` available and
+        ``batch_svn_commit`` enabled, all built artifacts are committed in one
+        atomic ``svnmucc`` transaction after parallel builds complete.
+        Otherwise the upload phase is serialized by ``UPLOAD_LOCK`` inside the
+        step functions. Records are returned in submission order; an unexpected
+        exception in one project is recorded as a failed record instead of
+        aborting the run.
         """
+        if self._should_batch_svn(enabled_projects):
+            return self._run_projects_batch_svn(enabled_projects)
+
         workers = self._max_workers(len(enabled_projects))
         if workers <= 1:
             return [self.run_one(proj_config) for proj_config in enabled_projects]

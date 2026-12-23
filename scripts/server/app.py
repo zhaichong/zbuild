@@ -219,6 +219,21 @@ def _assert_allowed_svn_url(url: object, execution_config: Dict[str, Any]) -> No
 # Config Format Converters (Python snake_case <-> Frontend camelCase)
 # ---------------------------------------------------------------------------
 
+def _safe_max_concurrent(value: Any, default: int = 4) -> int:
+    try:
+        return max(1, min(8, int(value or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
+
+
 def py_config_to_frontend(py: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(py, dict):
         py = {}
@@ -254,6 +269,10 @@ def py_config_to_frontend(py: Dict[str, Any]) -> Dict[str, Any]:
         "uploadToServer": py.get("mode") == "server",
         "localOutputDir": py.get("local_output", ""),
         "serverUploadPaths": py.get("server_upload_paths") or {},
+        "maxConcurrent": _safe_max_concurrent(py.get("max_concurrent", py.get("maxConcurrent", 4)), 4),
+        "skipTypecheck": _safe_bool(py.get("skip_typecheck", py.get("skipTypecheck", True)), True),
+        "buildAccel": _safe_bool(py.get("build_accel", py.get("buildAccel", True)), True),
+        "batchSvnCommit": _safe_bool(py.get("batch_svn_commit", py.get("batchSvnCommit", True)), True),
         "enableDeskPet": py.get("enable_desk_pet") is not False,
         "deskPetStyle": "blob" if py.get("desk_pet_style") == "blob" else "pixel",
         "pdm": {
@@ -316,6 +335,10 @@ def frontend_config_to_py(fe: Dict[str, Any]) -> Dict[str, Any]:
         "auto_install_deps": True,
         "auto_pull": True,
         "skip_svn_commit": False,
+        "max_concurrent": _safe_max_concurrent(fe.get("maxConcurrent", fe.get("max_concurrent", 4)), 4),
+        "skip_typecheck": _safe_bool(fe.get("skipTypecheck", fe.get("skip_typecheck", True)), True),
+        "build_accel": _safe_bool(fe.get("buildAccel", fe.get("build_accel", True)), True),
+        "batch_svn_commit": _safe_bool(fe.get("batchSvnCommit", fe.get("batch_svn_commit", True)), True),
         "node_required_version": "14.21.3",
         "tools": {
             "git": tools.get("git", ""),
@@ -1293,7 +1316,7 @@ def create_app(
     workspace_service = workspace or WorkspaceManager(data_root, {})
     manager = task_manager or TaskManager(
         store, runner or runner_service, workspace_service,
-        max_concurrency=int(os.environ.get("ZBUILD_MAX_CONCURRENCY", "2")),
+        max_concurrency=int(os.environ.get("ZBUILD_MAX_CONCURRENCY", "4")),
     )
     config = config_service or WebConfigService(data_root / "web-config.json")
     if config_service is None and not config.path.exists():

@@ -512,6 +512,44 @@ def _parse_cache_descriptor_response(raw: str) -> Dict[str, Any]:
 
 
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_DEFAULT_PDM_HOST_FALLBACKS: Dict[str, str] = {
+    "yarwardpdm.com.cn": "192.168.30.118",
+}
+
+
+def _resolve_connect_host(host: str) -> str:
+    """Fall back to a known intranet IP when DNS fails or returns a Clash/TUN Fake-IP."""
+    fallback = _DEFAULT_PDM_HOST_FALLBACKS.get(str(host or "").strip().lower())
+    if not fallback:
+        return host
+    try:
+        resolved_ip = socket.gethostbyname(host)
+        if ipaddress.ip_address(resolved_ip) in _FAKE_IP_NET:
+            return fallback
+    except Exception:
+        return fallback
+    return host
+
+
+class _DirectHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that bypasses proxy Fake-IP DNS for known intranet PDM hosts."""
+
+    def connect(self) -> None:
+        orig_host = self.host
+        target_host = _resolve_connect_host(orig_host)
+        if target_host == orig_host:
+            super().connect()
+            return
+        self.host = target_host
+        try:
+            super().connect()
+        finally:
+            self.host = orig_host
+
+
+class _DirectHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request):
+        return self.do_open(_DirectHTTPConnection, req)
 
 
 def _diagnose_connection_issue(full_url: str) -> str:
@@ -562,7 +600,9 @@ class WindchillPDMClient:
             handlers: List[Any] = [urllib.request.HTTPCookieProcessor(self._cookie_jar)]
             if not use_proxy:
                 # Intranet Windchill servers (e.g. yarwardpdm.com.cn -> 192.168.x.x) must bypass
-                # Windows system / env HTTP proxies (Clash/V2Ray), which otherwise return HTTP 502.
+                # Windows system / env HTTP proxies (Clash/V2Ray), which otherwise return HTTP 502,
+                # and fall back to known intranet IPs if TUN fake-ip hijacks DNS.
+                handlers.insert(0, _DirectHTTPHandler())
                 handlers.insert(0, urllib.request.ProxyHandler({}))
             self._opener = urllib.request.build_opener(*handlers)
         self._session_warmed = False
